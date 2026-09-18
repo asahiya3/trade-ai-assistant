@@ -19,8 +19,9 @@ cd trade-ai-assistant
 
 ### 3. 必要なライブラリのインストール
 以下のコマンドを実行して、必要なPythonパッケージをインストールします。
+（※Macの場合は `pip` の代わりに `pip3` を使用してください）
 ```bash
-pip install -r requirements.txt
+pip3 install -r requirements.txt
 ```
 
 ### 4. 環境変数（APIキー）の設定
@@ -31,8 +32,25 @@ pip install -r requirements.txt
 GEMINI_API_KEY=あなたのGemini_APIキーをここに貼り付けます
 ```
 
-## 実行方法
-ローカル環境でスクリプトを手動実行する場合は、以下のコマンドを入力します。
+### 5. API通信のテスト（推奨）
+本番スクリプトを動かす前に、Gemini APIとの接続が正常に行えるかを確認します。
+将来、システムが予期せぬエラーで停止した際の死活監視ツール（通信チェッカー）としても利用できます。
 ```bash
-python trading.py
+python3 test_gemini.py
+```
+Geminiからの応答が表示されれば準備完了です。
+
+## 実行方法
+ローカル環境でメインスクリプトを手動実行する場合は、以下のコマンドを入力します。
+（※Macの場合は `python` の代わりに `python3` を使用してください）
+```bash
+python3 trading.py
+```
+
+## トラブルシューティング
+**Mac環境で `cryptography` のビルドエラー（赤いエラー）が出る場合**
+以下の手順で、コンパイル済みの安定版を直接インストールしてから再度お試しください。
+```bash
+pip3 install cryptography==41.0.7
+pip3 install -r requirements.txt
 ```
