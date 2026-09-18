@@ -1,0 +1,31 @@
+name: Auto Trade Screening
+
+on:
+  schedule:
+    # 毎日 日本時間の17:00 (UTCの08:00) に自動実行（土日も含む）
+    - cron: '0 8 * * *'
+  workflow_dispatch: # Actionsタブから手動で即時実行するための設定
+
+jobs:
+  run-screening:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: リポジトリをチェックアウト
+        uses: actions/checkout@v4
+
+      - name: Python 3.9 のセットアップ
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+
+      - name: 必要なライブラリのインストール
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: スクリーニングスクリプトの実行
+        env:
+          # GitHub Secretsに登録したAPIキーを環境変数として読み込ませる
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python trading.py

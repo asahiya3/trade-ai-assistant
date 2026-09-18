@@ -2,6 +2,10 @@
 yfinance
 pandas
 numpy
+openpyxl
+
+# JPXサイトのスクレイピング用
+beautifulsoup4
 
 # Gemini API連携用（最新のGoogle公式ライブラリ）
 google-genai
@@ -9,5 +13,5 @@ google-genai
 # ローカル環境でのAPIキー(.env)読み込み用
 python-dotenv
 
-# 今後のLINE/Slack通知拡張用
+# Web通信および今後のLINE/Slack通知拡張用
 requests
