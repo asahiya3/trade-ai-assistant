@@ -17,7 +17,7 @@ print("Geminiにメッセージを送信中...")
 
 # AIにテストメッセージを送信
 response = client.models.generate_content(
-    model='gemini-2.5-flash',
+    model='gemini-3.5-flash',
     contents='システムトレードのAPI接続テストです。短い挨拶と、意気込みを1文で返してください。'
 )
 

@@ -199,7 +199,7 @@ def get_ai_judgment(screening_text):
     for attempt in range(1, max_retries + 1):
         try:
             # 安定稼働と速度を重視し、無料枠でも強靭なgemini-2.5-flashを採用
-            response = client.models.generate_content(model='gemini-2.5-flash', contents=prompt)
+            response = client.models.generate_content(model='gemini-3.5-flash', contents=prompt)
             return response.text
         except Exception as e:
             print(f"Gemini API通信エラー (試行 {attempt}/{max_retries}): {e}")
