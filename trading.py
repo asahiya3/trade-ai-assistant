@@ -194,29 +194,94 @@ def get_ai_judgment(screening_text):
     
     prompt = f"{system_instruction}\n\n{screening_text}"
     
-    # 安定稼働と速度を重視し、無料枠でも強靭なgemini-2.5-flashを採用
-    response = client.models.generate_content(
-        model='gemini-2.5-flash',
-        contents=prompt
-    )
-    return response.text
+    # 503エラー対策：最大3回（60秒間隔）リトライする
+    max_retries = 3
+    for attempt in range(1, max_retries + 1):
+        try:
+            # 安定稼働と速度を重視し、無料枠でも強靭なgemini-2.5-flashを採用
+            response = client.models.generate_content(model='gemini-2.5-flash', contents=prompt)
+            return response.text
+        except Exception as e:
+            print(f"Gemini API通信エラー (試行 {attempt}/{max_retries}): {e}")
+            if attempt < max_retries:
+                print("サーバー混雑のため60秒待機して再試行します...")
+                time.sleep(60)
+            else:
+                # リトライしてもダメだった場合は、プログラムを強制終了させず、エラー文字列を返してLINEに通知させる
+                return f"【エラー】Gemini APIサーバーの混雑により、AI判定に失敗しました。\n詳細: {e}"
 
 # ==========================================
-# 4. メイン実行ブロック
+# 4. LINE通知機能
+# ==========================================
+def send_line_message(text):
+    """指定されたテキストメッセージをLINE Messaging API経由で自身の端末に送信する"""
+    # 環境変数からLINEの認証情報を取得
+    line_token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
+    line_user_id = os.environ.get("LINE_USER_ID")
+    
+    # トークンが設定されていない場合（ローカルテスト時など）はスキップ
+    if not line_token or not line_user_id:
+        print("LINEの連携設定がないため、通知はスキップします。")
+        return
+        
+    # LINE Messaging APIのエンドポイント
+    url = "https://api.line.me/v2/bot/message/push"
+    
+    # リクエストヘッダー（認証情報とデータ形式の指定）
+    headers = {
+        "Authorization": f"Bearer {line_token}",
+        "Content-Type": "application/json"
+    }
+    
+    # 送信するデータのペイロード（送信先とメッセージ内容）
+    data = {
+        "to": line_user_id,
+        "messages": [{"type": "text", "text": text}]
+    }
+    
+    try:
+        # POSTリクエストでLINEサーバーに送信
+        response = requests.post(url, headers=headers, json=data)
+        response.raise_for_status() # エラーがあれば例外を発生させる
+        print("LINEへの通知を完了しました。")
+    except Exception as e:
+        print(f"LINE通知エラー: {e}")
+
+# ==========================================
+# 5. メイン実行ブロック
 # ==========================================
 if __name__ == "__main__":
     print("--- 自動トレードシステム起動 ---")
     
-    # ① Pythonによる2段階スクリーニングの実行
-    screening_result = run_screening()
-    print("\n" + "="*40)
-    print(screening_result)
-    print("="*40 + "\n")
-    
-    # ② 候補銘柄が存在した場合のみ、Gemini APIに送信して最終判定を実施
-    if "ありませんでした" not in screening_result:
-        final_answer = get_ai_judgment(screening_result)
-        print("====== AIの銘柄評価とアドバイス ======")
-        print(final_answer)
-    else:
-        print("候補銘柄がないため、AI判定はスキップします。")
+    try:
+        # ① Pythonによる2段階スクリーニングの実行
+        screening_result = run_screening()
+        print("\n" + "="*40)
+        print(screening_result)
+        print("="*40 + "\n")
+        
+        # ② 候補銘柄が存在した場合のみ、Gemini APIに送信して最終判定を実施
+        if "ありませんでした" not in screening_result:
+            
+            # AIによる最終評価を取得（通信エラー時はエラーメッセージが文字列として返ってくる）
+            final_answer = get_ai_judgment(screening_result)
+            
+            print("====== AIの銘柄評価とアドバイス ======")
+            print(final_answer)
+            
+            # ③ AIの評価結果（または混雑エラーの報告）をLINEに送信
+            send_line_message(f"【本日のAIトレード判定】\n\n{final_answer}")
+        else:
+            print("候補銘柄がないため、AI判定はスキップします。")
+            
+            # ③ 候補ゼロの場合は、その旨をLINEへ通知
+            send_line_message("本日のスクリーニング条件に一致する銘柄はありませんでした。")
+            
+    except Exception as e:
+        # スクリーニング中の通信エラーや、予期せぬプログラムの停止をすべてキャッチしてLINEに通知
+        error_msg = f"【システムエラー発生】\n自動トレードの実行中に予期せぬエラーが発生し、処理を中断しました。\n\n詳細: {e}"
+        print(error_msg)
+        
+        # 関数が定義されていればLINEへ送信
+        if 'send_line_message' in globals():
+            send_line_message(error_msg)

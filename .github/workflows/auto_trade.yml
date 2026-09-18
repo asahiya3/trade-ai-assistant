@@ -2,8 +2,8 @@ name: Auto Trade Screening
 
 on:
   schedule:
-    # 毎日 日本時間の17:00 (UTCの08:00) に自動実行（土日も含む）
-    - cron: '0 8 * * *'
+    # 毎日 日本時間の20:00 (UTCの11:00)、平日(月〜金)のみ自動実行
+    - cron: '0 11 * * 1-5'
   workflow_dispatch: # Actionsタブから手動で即時実行するための設定
 
 jobs:
@@ -26,6 +26,7 @@ jobs:
 
       - name: スクリーニングスクリプトの実行
         env:
-          # GitHub Secretsに登録したAPIキーを環境変数として読み込ませる
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
         run: python trading.py
