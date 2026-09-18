@@ -1,3 +1,4 @@
+import os
 import numpy as np
 import pandas as pd
 import yfinance as yf
@@ -5,22 +6,40 @@ import time
 import requests
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
 
+# ==========================================
+# 1. 初期設定：APIキーの読み込み
+# ==========================================
+# .envファイルから環境変数を読み込む（APIキーの直書き防止）
+load_dotenv()
+api_key = os.environ.get("GEMINI_API_KEY")
+if not api_key:
+    print("エラー: APIキーが設定されていません。.envファイルを確認してください。")
+    exit()
 
+# Gemini APIクライアントの初期化
+client = genai.Client(api_key=api_key)
+
+# ==========================================
+# 2. スクリーニング機能（テクニカル計算と銘柄抽出）
+# ==========================================
 def fetch_and_calculate_indicators(ticker_symbol: str, period: str = "1y") -> pd.DataFrame:
-    """株価データを取得し、すべてのテクニカル指標とシグナルを計算して返す"""
-    
+    """指定した銘柄の株価データを取得し、各種テクニカル指標と売買シグナルを計算する"""
     ticker = yf.Ticker(ticker_symbol)
     df = ticker.history(period=period)
 
     if df.empty:
         raise ValueError(f"データが取得できませんでした: {ticker_symbol}")
 
-    # 移動平均線 (SMA) と RSI の計算
+    # 移動平均線（SMA）の計算
     df["SMA5"] = df["Close"].rolling(window=5).mean()
     df["SMA25"] = df["Close"].rolling(window=25).mean()
     df["SMA75"] = df["Close"].rolling(window=75).mean()
 
+    # RSI(14)の計算（ワイルダーの定義に基づく指数平滑移動平均を使用）
     diff = df["Close"].diff()
     gain = diff.clip(lower=0)
     loss = -diff.clip(upper=0)
@@ -30,95 +49,174 @@ def fetch_and_calculate_indicators(ticker_symbol: str, period: str = "1y") -> pd
     rs = avg_gain / avg_loss
     df["RSI14"] = 100 - (100 / (1 + rs))
     
-    # 流動性とボラティリティ
+    # 出来高の5日移動平均と、1日のボラティリティ（値幅率）
     df["Vol_SMA5"] = df["Volume"].rolling(window=5).mean()
     df["Daily_Range_Pct"] = ((df["High"] - df["Low"]) / df["Close"]).rolling(window=5).mean()
 
-    # --- 売買シグナル判定 ---
+    # 前日のデータを取得（トレンド判定・窓開け暴落判定用）
     sma25_yesterday = df["SMA25"].shift(1)
     close_yesterday = df["Close"].shift(1)
 
-    # 【勝率特化ロジック】陽線フィルターの追加と下ヒゲの削除
-    cond_yosen = df["Close"] > df["Open"]
-    cond_base = (df["Close"] > df["SMA25"]) & (df["RSI14"] < 50) & cond_yosen
-    
-    cond_vol = df["Vol_SMA5"] > 100000
-    cond_trend = df["SMA25"] > sma25_yesterday
-    cond_no_crash = df["Open"] >= (close_yesterday * 0.97)
-    cond_volatility = df["Daily_Range_Pct"] >= 0.01
+    # --- 厳格なクオンツ条件の定義 ---
+    cond_yosen = df["Close"] > df["Open"] # 本日が陽線であること
+    cond_base = (df["Close"] > df["SMA25"]) & (df["RSI14"] < 50) & cond_yosen # 25日線上、RSI50未満（冷え込み）、陽線
+    cond_vol = df["Vol_SMA5"] > 100000 # 5日平均出来高が10万株以上（最低限の流動性）
+    cond_trend = df["SMA25"] > sma25_yesterday # 25日線が上向き（トレンドが上）
+    cond_no_crash = df["Open"] >= (close_yesterday * 0.97) # 前日終値から3%以上の窓開け下落をしていないこと
+    cond_volatility = df["Daily_Range_Pct"] >= 0.01 # 一定のボラティリティ（値幅）があること
 
-    # すべての条件を満たした場合のみ True
+    # すべての条件を満たした場合のみ True となるシグナル列を作成
     df["Buy_Signal"] = cond_base & cond_vol & cond_trend & cond_no_crash & cond_volatility
 
     return df
 
-# JPX 上場銘柄一覧ページからのデータ取得
-page_url = "https://www.jpx.co.jp/markets/statistics-equities/misc/01.html"
-response = requests.get(page_url)
-response.raise_for_status()
-soup = BeautifulSoup(response.text, "html.parser")
-excel_url = None
+def run_screening():
+    """JPXから最新の銘柄一覧を取得し、全銘柄に対して2段階スクリーニングを実行する"""
+    # JPXの公式サイトから上場銘柄一覧のExcelファイルを動的にスクレイピングして取得
+    page_url = "https://www.jpx.co.jp/markets/statistics-equities/misc/01.html"
+    response = requests.get(page_url)
+    response.raise_for_status()
+    soup = BeautifulSoup(response.text, "html.parser")
+    excel_url = None
 
-for link in soup.find_all("a", href=True):
-    href = link["href"]
-    if href.endswith(".xls") or href.endswith(".xlsx"):
-        excel_url = urljoin(page_url, href)
-        break
+    for link in soup.find_all("a", href=True):
+        href = link["href"]
+        if href.endswith(".xls") or href.endswith(".xlsx"):
+            excel_url = urljoin(page_url, href)
+            break
 
-if excel_url is None:
-    raise RuntimeError("上場銘柄一覧のExcelファイルが見つかりません。")
+    if excel_url is None:
+        raise RuntimeError("上場銘柄一覧のExcelファイルが見つかりません。")
 
-print("取得URL:", excel_url)
-df_jpx = pd.read_excel(excel_url, sheet_name=0)
+    print("JPXから銘柄一覧を取得中...")
+    df_jpx = pd.read_excel(excel_url, sheet_name=0)
 
-exclude_categories = [
-    "ETF・ETN", "REIT・ベンチャーファンド・カントリーファンド・インフラファンド", "PRO Market", "プライム（外国株式）", "グロース（外国株式）", "スタンダード（外国株式）", "出資証券"
-]
-df_filtered = df_jpx[~df_jpx["市場・商品区分"].isin(exclude_categories)].copy()
-df_filtered["コード"] = df_filtered["コード"].astype(str) + ".T"
-tickers = df_filtered["コード"].tolist()
-names = df_filtered["銘柄名"].tolist()
-
-print(f"銘柄数: {len(tickers)}")
-
-buy_candidates = []
-index = 0
-
-print("スクリーニングを開始します...")
-for t, name in zip(tickers, names):
-    try:
-        index = index + 1
-        df = fetch_and_calculate_indicators(t, period="1y")
-        latest = df.iloc[-1]
-
-        if latest["Buy_Signal"]:
-            kairi = ((latest["Close"] - latest["SMA25"]) / latest["SMA25"]) * 100
-            
-            # 【勝率UP】高値掴みを防ぐため、本日の終値の0.5%下を狙う
-            limit_price = latest["Close"] * 0.995
-            
-            buy_candidates.append(
-                {
-                    "name": name,
-                    "close": latest["Close"],
-                    "rsi": round(latest["RSI14"], 1),
-                    "volume": int(latest["Vol_SMA5"]),
-                    "kairi": round(kairi, 2),
-                    "limit_price": limit_price
-                }
-            )
-    except Exception as e:
-        continue
+    # 対象外とする市場や商品のカテゴリ（ETFや外国株などを除外）
+    exclude_categories = [
+        "ETF・ETN", "REIT・ベンチャーファンド・カントリーファンド・インフラファンド", "PRO Market", "プライム（外国株式）", "グロース（外国株式）", "スタンダード（外国株式）", "出資証券"
+    ]
+    df_filtered = df_jpx[~df_jpx["市場・商品区分"].isin(exclude_categories)].copy()
     
-    if index % 100 == 0:
-        print(f"...{index}件 処理中...")
+    # yfinance用のティッカーシンボル（末尾に.Tをつける）を作成
+    df_filtered["コード"] = df_filtered["コード"].astype(str) + ".T"
+    tickers = df_filtered["コード"].tolist()
+    names = df_filtered["銘柄名"].tolist()
 
-# === 出力部分のフォーマット ===
-print("\n【✨ 厳選・押し目買い候補銘柄 ✨】")
-if not buy_candidates:
-    print("条件に一致する銘柄はありませんでした。")
-else:
-    for item in buy_candidates:
-        print(f"{item['name']}： 現在値={item['close']:.1f}円 | 🎯目安指値={item['limit_price']:.1f}円 (25日線乖離: {item['kairi']:+.2f}%) | RSI={item['rsi']:.1f} | 出来高={item['volume']:,}株")
+    print(f"スクリーニング対象銘柄数: {len(tickers)}件")
+    
+    buy_candidates = []
+    index = 0
 
-print("\n処理が完了しました！")
+    print("株価データの取得と条件判定を開始します（数分かかります）...")
+    for t, name in zip(tickers, names):
+        try:
+            index += 1
+            # 第1段階：テクニカル指標の計算とシグナル判定
+            df = fetch_and_calculate_indicators(t, period="1y")
+            latest = df.iloc[-1]
+
+            if latest["Buy_Signal"]:
+                # ==========================================
+                # 第2段階：ファンダメンタルズ（ROE）の追加テスト
+                # ==========================================
+                ticker_obj = yf.Ticker(t)
+                info = ticker_obj.info
+                roe = info.get('returnOnEquity', None)
+                
+                # ROEデータが存在し、かつ明らかな赤字・低効率（例: 3%未満）の場合のみ除外
+                # ※日本株はyfinance側でデータが欠損しているケース（None）が多いため、Noneは通す安全設計
+                if roe is not None and roe < 0.03:
+                    continue
+                # ==========================================
+
+                # 25日線からの乖離率と、安全マージンを取った目安指値（現在値の-0.5%）を計算
+                kairi = ((latest["Close"] - latest["SMA25"]) / latest["SMA25"]) * 100
+                limit_price = latest["Close"] * 0.995
+                
+                # 表示用のROE文字列（データがない場合は「データなし」としてAIにも伝える）
+                roe_str = f"{roe*100:.1f}%" if roe is not None else "データなし"
+                
+                # AI判定用のテキストデータとしてリストに格納
+                buy_candidates.append(
+                    f"・{name} ({t}) : 現在値 {latest['Close']:.1f}円 | 目安指値 {limit_price:.1f}円 | 25日線乖離 {kairi:+.2f}% | RSI {latest['RSI14']:.1f} | 出来高 {int(latest['Vol_SMA5']):,}株 | ROE {roe_str}"
+                )
+        except Exception:
+            # データ取得エラーや上場廃止銘柄などはスキップ
+            continue
+        
+        # 進捗状況の出力
+        if index % 500 == 0:
+            print(f"...{index}件 処理完了...")
+
+    if not buy_candidates:
+        return "本日のスクリーニング条件に一致する銘柄はありませんでした。"
+    
+    report_text = "【本日の厳選・押し目買い候補銘柄】\n" + "\n".join(buy_candidates)
+    return report_text
+
+# ==========================================
+# 3. AI判定機能（Gemini API連携）
+# ==========================================
+def get_ai_judgment(screening_text):
+    """2段階スクリーニングを通過した銘柄を、AIがリスク管理の観点から最終ランク付けする"""
+    print("\nGemini APIへ相場分析と銘柄評価を依頼中...")
+    
+    # AIに与えるペルソナと厳格な評価基準のプロンプト
+    system_instruction = """
+    # 役割
+    あなたは、勝率60%・プロフィットファクター2.1以上の厳格なアルゴリズムを通過した候補銘柄の中から、実運用のための「最終ランキング」を決定する専属のクオンツ・アナリストです。
+    未来の株価予測は一切行わず、与えられた客観的な数値とリスク管理の原則のみに基づいて論理的に判断を下してください。
+
+    # 入力
+    Pythonスクリプトが出力した【✨ 厳選・押し目買い候補銘柄 ✨】のテキストデータ。
+
+    # 評価基準（以下の1〜5の順で厳格に審査すること）
+    1. 流動性テスト（最重要）： 出来高が30万株未満の銘柄は「大口の売りによる窓開け暴落リスクが高い」と判定し、推奨リストから除外する。
+    2. セクター分散テスト： 長期保有のコア陣形（デンソー、日本電気硝子、大阪ソーダ、シマダヤ、NTT、第一興商、インターメスティック）と業種が被る銘柄は、共倒れリスクを防ぐために優先度を一段階下げる。
+    3. 過熱感テスト： RSIが低い（より冷え切っている）銘柄を高く評価する。
+    4. 安全距離テスト： 25日線乖離率が低い（より支持線に近い）銘柄を高く評価する。
+    5. ファンダメンタルズテスト： ROEがより高い（稼ぐ力が強い）銘柄を最終的に高く評価する。
+
+    # 出力形式
+    前置きや挨拶は一切省き、以下のフォーマットで出力してください。
+
+    【🏆 本日の大本命（第1位）】
+    ・銘柄名：
+    ・明日セットすべき指値：
+    ・選定理由：（出来高、RSI、ROE、セクター分散の観点から3行以内で）
+
+    【🥈 次点（第2位）】
+    ・銘柄名：
+
+    【⚠️ リスク判定（見送り推奨）】
+    ・銘柄名とその理由：（例：出来高が14万株しかなく、流動性リスクがあるため等）
+    """
+    
+    prompt = f"{system_instruction}\n\n{screening_text}"
+    
+    # 安定稼働と速度を重視し、無料枠でも強靭なgemini-2.5-flashを採用
+    response = client.models.generate_content(
+        model='gemini-2.5-flash',
+        contents=prompt
+    )
+    return response.text
+
+# ==========================================
+# 4. メイン実行ブロック
+# ==========================================
+if __name__ == "__main__":
+    print("--- 自動トレードシステム起動 ---")
+    
+    # ① Pythonによる2段階スクリーニングの実行
+    screening_result = run_screening()
+    print("\n" + "="*40)
+    print(screening_result)
+    print("="*40 + "\n")
+    
+    # ② 候補銘柄が存在した場合のみ、Gemini APIに送信して最終判定を実施
+    if "ありませんでした" not in screening_result:
+        final_answer = get_ai_judgment(screening_result)
+        print("====== AIの銘柄評価とアドバイス ======")
+        print(final_answer)
+    else:
+        print("候補銘柄がないため、AI判定はスキップします。")
