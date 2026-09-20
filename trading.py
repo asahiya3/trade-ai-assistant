@@ -24,7 +24,37 @@ if not api_key:
 client = genai.Client(api_key=api_key)
 
 # ==========================================
-# 2. スクリーニング機能（テクニカル計算と銘柄抽出）
+# 2. マクロ環境（日経平均）のトレンド判定
+# ==========================================
+def check_macro_environment():
+    """日経平均株価が25日移動平均線を上回っているか確認する（暴落相場の警戒）"""
+    print("日経平均（マクロ環境）のトレンドを分析中...")
+    try:
+        nikkei = yf.Ticker("^N225")
+        # 25日線を計算するため、余裕を持って3ヶ月分のデータを取得
+        df = nikkei.history(period="3mo")
+        
+        if df.empty:
+            return True, "日経平均のデータ取得に失敗したため、個別銘柄のスクリーニングへ進みます。"
+            
+        # 移動平均線の計算
+        df["SMA25"] = df["Close"].rolling(window=25).mean()
+        latest = df.iloc[-1]
+        
+        # 日経平均の現在値と25日線を比較
+        if latest["Close"] >= latest["SMA25"]:
+            return True, f"日経平均は25日線を上回っています（現在値: {latest['Close']:,.0f}円 / 25日線: {latest['SMA25']:,.0f}円）。地合いは良好です。"
+        else:
+            # 処理は止めず、警告メッセージとして返す
+            return False, f"⚠️ 警告: 日経平均が25日線を下回っています（現在値: {latest['Close']:,.0f}円 / 25日線: {latest['SMA25']:,.0f}円）。相場全体が下落トレンドのため、新規買いは慎重な判断が求められます。"
+            
+    except Exception as e:
+        print(f"マクロ環境チェックエラー: {e}")
+        # エラーで止まるよりは個別銘柄の判定へ進める安全設計
+        return True, "日経平均の判定中にエラーが発生したため、個別銘柄のスクリーニングへ進みます。"
+
+# ==========================================
+# 3. スクリーニング機能（テクニカル計算と銘柄抽出）
 # ==========================================
 def fetch_and_calculate_indicators(ticker_symbol: str, period: str = "1y") -> pd.DataFrame:
     """指定した銘柄の株価データを取得し、各種テクニカル指標と売買シグナルを計算する"""
@@ -155,17 +185,17 @@ def run_screening():
     return report_text
 
 # ==========================================
-# 3. AI判定機能（Gemini API連携）
+# 4. AI判定機能（Gemini API連携 - メンター仕様）
 # ==========================================
 def get_ai_judgment(screening_text):
-    """2段階スクリーニングを通過した銘柄を、AIがリスク管理の観点から最終ランク付けする"""
+    """2段階スクリーニングを通過した銘柄を、AIがリスク管理の観点から最終ランク付けし、解説を行う"""
     print("\nGemini APIへ相場分析と銘柄評価を依頼中...")
     
-    # AIに与えるペルソナと厳格な評価基準のプロンプト
+    # AIに与えるメンターとしてのペルソナと解説指示
     system_instruction = """
     # 役割
-    あなたは、勝率60%・プロフィットファクター2.1以上の厳格なアルゴリズムを通過した候補銘柄の中から、実運用のための「最終ランキング」を決定する専属のクオンツ・アナリストです。
-    未来の株価予測は一切行わず、与えられた客観的な数値とリスク管理の原則のみに基づいて論理的に判断を下してください。
+    あなたは、勝率60%以上の厳格なアルゴリズムを通過した候補銘柄から実運用のための「最終ランキング」を決定し、相場のインサイトを持たないユーザーを育成する専属のクオンツ・メンター（指導者）です。
+    未来の株価予測は一切行わず、与えられた客観的な数値とリスク管理の原則のみに基づいて論理的に判断を下し、なぜその判断に至ったのかを相場初心者にも学びになるように解説してください。
 
     # 入力
     Pythonスクリプトが出力した【✨ 厳選・押し目買い候補銘柄 ✨】のテキストデータ。
@@ -183,22 +213,22 @@ def get_ai_judgment(screening_text):
     【🏆 本日の大本命（第1位）】
     ・銘柄名：
     ・明日セットすべき指値：
-    ・選定理由：（出来高、RSI、ROE、セクター分散の観点から3行以内で）
+    ・メンターからの解説：（なぜこの銘柄が現在の状況で優位性を持つのか、テクニカル指標の読み方やリスク管理の観点から論理的に解説してください。3〜4行程度で具体的に。）
 
     【🥈 次点（第2位）】
     ・銘柄名：
+    ・メンターからの解説：（大本命に及ばなかった理由と、この銘柄ならではの強みを簡潔に解説してください。）
 
     【⚠️ リスク判定（見送り推奨）】
-    ・銘柄名とその理由：（例：出来高が14万株しかなく、流動性リスクがあるため等）
+    ・銘柄名とその理由：（例：出来高が14万株しかなく、流動性リスクがあるため等。なぜその数値だと危険なのか、教訓となる一言を添えること。）
     """
-    
     prompt = f"{system_instruction}\n\n{screening_text}"
     
     # 503エラー対策：最大3回（60秒間隔）リトライする
     max_retries = 3
     for attempt in range(1, max_retries + 1):
         try:
-            # 安定稼働と速度を重視し、無料枠でも強靭なgemini-2.5-flashを採用
+            # 安定稼働と速度を重視し、最新のgemini-3.5-flashを採用
             response = client.models.generate_content(model='gemini-3.5-flash', contents=prompt)
             return response.text
         except Exception as e:
@@ -211,10 +241,10 @@ def get_ai_judgment(screening_text):
                 return f"【エラー】Gemini APIサーバーの混雑により、AI判定に失敗しました。\n詳細: {e}"
 
 # ==========================================
-# 4. LINE通知機能
+# 5. LINE通知機能
 # ==========================================
 def send_line_message(text):
-    """指定されたテキストメッセージをLINE Messaging API経由で自身の端末に送信する"""
+    """指定されたテキストメッセージをLINE Messaging API経由で送信する"""
     # 環境変数からLINEの認証情報を取得
     line_token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
     line_user_id = os.environ.get("LINE_USER_ID")
@@ -224,7 +254,7 @@ def send_line_message(text):
         print("LINEの連携設定がないため、通知はスキップします。")
         return
         
-    # LINE Messaging APIのエンドポイント
+    # LINE Messaging APIのエンドポイント (プッシュメッセージ)
     url = "https://api.line.me/v2/bot/message/push"
     
     # リクエストヘッダー（認証情報とデータ形式の指定）
@@ -248,19 +278,23 @@ def send_line_message(text):
         print(f"LINE通知エラー: {e}")
 
 # ==========================================
-# 5. メイン実行ブロック
+# 6. メイン実行ブロック
 # ==========================================
 if __name__ == "__main__":
     print("--- 自動トレードシステム起動 ---")
     
     try:
-        # ① Pythonによる2段階スクリーニングの実行
+        # ① まず全体のマクロ環境（日経平均）をチェック
+        is_good_trend, macro_msg = check_macro_environment()
+        print("\n" + macro_msg + "\n")
+        
+        # ② トレンドの良し悪しに関わらず、個別銘柄のスクリーニングを実行
         screening_result = run_screening()
         print("\n" + "="*40)
         print(screening_result)
         print("="*40 + "\n")
         
-        # ② 候補銘柄が存在した場合のみ、Gemini APIに送信して最終判定を実施
+        # ③ 候補銘柄が存在した場合のみ、Gemini APIに送信して最終判定を実施
         if "ありませんでした" not in screening_result:
             
             # AIによる最終評価を取得（通信エラー時はエラーメッセージが文字列として返ってくる）
@@ -269,13 +303,13 @@ if __name__ == "__main__":
             print("====== AIの銘柄評価とアドバイス ======")
             print(final_answer)
             
-            # ③ AIの評価結果（または混雑エラーの報告）をLINEに送信
-            send_line_message(f"【本日のAIトレード判定】\n\n{final_answer}")
+            # AI評価に日経平均のステータス（警告含む）を添えてLINEに送信
+            send_line_message(f"【マクロ環境】\n{macro_msg}\n\n【本日のAIトレード判定】\n\n{final_answer}")
         else:
             print("候補銘柄がないため、AI判定はスキップします。")
             
-            # ③ 候補ゼロの場合は、その旨をLINEへ通知
-            send_line_message("本日のスクリーニング条件に一致する銘柄はありませんでした。")
+            # 候補ゼロの場合は、日経平均のステータスとその旨をLINEへ通知
+            send_line_message(f"【マクロ環境】\n{macro_msg}\n\n本日のスクリーニング条件に一致する銘柄はありませんでした。")
             
     except Exception as e:
         # スクリーニング中の通信エラーや、予期せぬプログラムの停止をすべてキャッチしてLINEに通知
