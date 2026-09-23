@@ -136,9 +136,13 @@ def run_screening():
     
     buy_candidates = []
     index = 0
+    error_count = 0 # 隠れていたエラーを数えるための変数
 
     print("株価データの取得と条件判定を開始します（数分かかります）...")
     for t, name in zip(tickers, names):
+        # 実行環境の違いによるYahoo Financeからのアクセス遮断（429エラー等）を防ぐための意図的な待機
+        time.sleep(0.2)
+        
         try:
             index += 1
             # 第1段階：テクニカル指標の計算とシグナル判定
@@ -170,13 +174,19 @@ def run_screening():
                 buy_candidates.append(
                     f"・{name} ({t}) : 現在値 {latest['Close']:.1f}円 | 目安指値 {limit_price:.1f}円 | 25日線乖離 {kairi:+.2f}% | RSI {latest['RSI14']:.1f} | 出来高 {int(latest['Vol_SMA5']):,}株 | ROE {roe_str}"
                 )
-        except Exception:
-            # データ取得エラーや上場廃止銘柄などはスキップ
+        except Exception as e:
+            # データ取得エラーや上場廃止の場合、最初のエラー5件だけをログに出力して原因を可視化する
+            error_count += 1
+            if error_count <= 5:
+                print(f"⚠️ [{t}] データ取得エラー詳細: {e}")
             continue
         
         # 進捗状況の出力
         if index % 500 == 0:
             print(f"...{index}件 処理完了...")
+
+    if error_count > 0:
+        print(f"\n※通信ブロック等により、合計 {error_count} 件の銘柄がデータ取得に失敗しスキップされました。")
 
     if not buy_candidates:
         return "本日のスクリーニング条件に一致する銘柄はありませんでした。"
@@ -220,7 +230,7 @@ def get_ai_judgment(screening_text):
     ・メンターからの解説：（大本命に及ばなかった理由と、この銘柄ならではの強みを簡潔に解説してください。）
 
     【⚠️ リスク判定（見送り推奨）】
-    ・銘柄名とその理由：（例：出来高が14万株しかなく、流動性リスクがあるため等。なぜその数値だと危険なのか、教訓となる一言を添えること。）
+    ・銘柄名とその理由：（例：出来高が14万株しかなく、流動性リスクがあるため等。なぜその数値だと危険なのか、教訓となる一言を添えること。※もし危険な銘柄が1つも存在しない場合でも、この項目を勝手に消さず、「本日は見送りを推奨する危険な銘柄はありませんでした。」と必ず記載してください。）
     """
     prompt = f"{system_instruction}\n\n{screening_text}"
     
