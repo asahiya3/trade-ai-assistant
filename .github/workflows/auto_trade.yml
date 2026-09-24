@@ -2,9 +2,8 @@ name: Auto Trade Screening
 
 on:
   schedule:
-    # 20時頃に通知を受け取るため、逆算して日本時間の19時17分に起動させる
-    # 渋滞を回避する「中途半端な分数」を指定
-    - cron: '17 10 * * 1-5'
+    - cron: '17 20 * * 1-5' # 日本時間20:17に実行
+      timezone: 'Asia/Tokyo'
   workflow_dispatch: # Actionsタブから手動で即時実行するための設定
 
 jobs:
