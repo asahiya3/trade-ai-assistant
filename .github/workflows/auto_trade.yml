@@ -29,9 +29,9 @@ jobs:
         id: restore-paper-ledger
         with:
           path: paper_trades.sqlite3
-          key: paper-ledger-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: paper-ledger-v2-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            paper-ledger-${{ github.ref_name }}-
+            paper-ledger-v2-${{ github.ref_name }}-
 
       - name: 必要なライブラリのインストール
         run: |
@@ -42,7 +42,7 @@ jobs:
         env:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
-        run: python trading.py --paper-trading --paper-lot-size 100 --use-gemini false
+        run: python trading.py --paper-trading --paper-lot-size 100 --paper-initial-capital 10000000 --paper-max-positions 5 --use-gemini false
 
       - name: ペーパートレード台帳をキャッシュに保存
         if: always()

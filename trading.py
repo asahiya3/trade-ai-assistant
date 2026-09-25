@@ -34,6 +34,29 @@ TSE_TIMEZONE_NAME = "Asia/Tokyo"
 TSE_DAILY_BAR_CUTOFF = datetime_time(15, 35)
 DEFAULT_PAPER_DB = "paper_trades.sqlite3"
 DEFAULT_PAPER_LOT_SIZE = 100
+DEFAULT_PAPER_INITIAL_CAPITAL = 10_000_000
+DEFAULT_PAPER_MAX_POSITIONS = 5
+
+# TOPIX500銘柄にはより細かい呼値が適用される場合があります。
+# 全銘柄で共通に使える「その他の銘柄」の呼値を採用し、合法な価格に保守的に丸めます。
+# JPXの制度変更予定（2027-03-01）後はこの表の見直しが必要です。
+TSE_OTHER_STOCK_TICKS = (
+    (1_000, 1),
+    (5_000, 5),
+    (10_000, 10),
+    (30_000, 10),
+    (50_000, 50),
+    (100_000, 100),
+    (300_000, 100),
+    (500_000, 500),
+    (1_000_000, 1_000),
+    (3_000_000, 1_000),
+    (5_000_000, 5_000),
+    (10_000_000, 10_000),
+    (30_000_000, 10_000),
+    (50_000_000, 50_000),
+    (float("inf"), 100_000),
+)
 
 # ==========================================
 # 1. 初期設定：APIキーの読み込み
@@ -214,24 +237,79 @@ def fetch_and_calculate_indicators(ticker_symbol: str, period: str = "1y") -> pd
     return df
 
 
+def tse_tick_size(price: float) -> int:
+    """価格水準に応じた、その他の東証内国株の呼値を返す。"""
+    for upper_bound, tick_size in TSE_OTHER_STOCK_TICKS:
+        if price <= upper_bound:
+            return tick_size
+    return TSE_OTHER_STOCK_TICKS[-1][1]
+
+
+def round_tse_price(price: float, direction: str = "down") -> float:
+    """JPX「その他の銘柄」の呼値で価格を上または下に丸める。"""
+    if not np.isfinite(price) or price <= 0:
+        raise ValueError("価格は有限の正数で指定してください。")
+    if direction not in {"down", "up"}:
+        raise ValueError("direction は 'down' または 'up' を指定してください。")
+
+    candidate = float(price)
+    # 丸めた結果が別価格帯に移った場合も、その価格帯で有効な刻みに合わせる。
+    for _ in range(4):
+        tick_size = tse_tick_size(candidate)
+        units = candidate / tick_size
+        rounded = (
+            np.floor(units + 1e-10) if direction == "down" else np.ceil(units - 1e-10)
+        ) * tick_size
+        rounded = float(rounded)
+        if tse_tick_size(rounded) == tick_size:
+            return rounded
+        candidate = rounded
+    return float(rounded)
+
+
+def build_exit_plan(entry_price: float, risk_per_share: float) -> Optional[dict]:
+    """約定価格とATRリスクから、呼値に沿った損切り・利確価格を作る。"""
+    if (
+        not np.isfinite(entry_price)
+        or not np.isfinite(risk_per_share)
+        or entry_price <= 0
+        or risk_per_share <= 0
+    ):
+        return None
+    stop = round_tse_price(entry_price - risk_per_share, "down")
+    if stop <= 0 or stop >= entry_price:
+        return None
+    actual_risk = entry_price - stop
+    target = round_tse_price(
+        entry_price + actual_risk * TAKE_PROFIT_R_MULTIPLE, "up"
+    )
+    return {"stop": stop, "target": target, "risk_per_share": actual_risk}
+
+
+def buy_limit_fill_price(bar: pd.Series, limit_price: float) -> Optional[float]:
+    """日足OHLC上で買い指値が約定したとみなす価格を呼値に合わせて返す。"""
+    if bar["Open"] <= limit_price:
+        rounded_open = round_tse_price(float(bar["Open"]), "up")
+        if rounded_open <= limit_price:
+            return rounded_open
+    if bar["Low"] <= limit_price:
+        return float(limit_price)
+    return None
+
+
 def build_trade_plan(signal_close: float, atr: float) -> Optional[dict]:
     """シグナル日の終値とATRから、翌営業日の参考売買価格を計算する。"""
     if not np.isfinite(signal_close) or not np.isfinite(atr) or signal_close <= 0 or atr <= 0:
         return None
 
-    entry = signal_close * (1 - ENTRY_LIMIT_DISCOUNT)
-    risk_per_share = atr * STOP_ATR_MULTIPLIER
-    stop = entry - risk_per_share
-    target = entry + risk_per_share * TAKE_PROFIT_R_MULTIPLE
-
-    if stop <= 0:
+    entry = round_tse_price(signal_close * (1 - ENTRY_LIMIT_DISCOUNT), "down")
+    exit_plan = build_exit_plan(entry, atr * STOP_ATR_MULTIPLIER)
+    if exit_plan is None:
         return None
 
     return {
         "entry": entry,
-        "stop": stop,
-        "target": target,
-        "risk_per_share": risk_per_share,
+        **exit_plan,
     }
 
 
@@ -250,19 +328,17 @@ def simulate_signal_trade(
 
     entry_bar = df.iloc[entry_position]
     limit_price = plan["entry"]
-    if entry_bar["Open"] <= limit_price:
-        # 買い指値より安く寄り付いた場合は、寄り値で約定したものとする。
-        entry_price = float(entry_bar["Open"])
-    elif entry_bar["Low"] <= limit_price:
-        entry_price = limit_price
-    else:
+    entry_price = buy_limit_fill_price(entry_bar, limit_price)
+    if entry_price is None:
         return {"status": "not_filled"}
 
-    risk_per_share = float(signal["ATR14"]) * STOP_ATR_MULTIPLIER
-    stop_price = entry_price - risk_per_share
-    target_price = entry_price + risk_per_share * TAKE_PROFIT_R_MULTIPLE
-    if stop_price <= 0:
+    exit_plan = build_exit_plan(
+        entry_price, float(signal["ATR14"]) * STOP_ATR_MULTIPLIER
+    )
+    if exit_plan is None:
         return {"status": "invalid_plan"}
+    stop_price = exit_plan["stop"]
+    target_price = exit_plan["target"]
 
     for holding_offset in range(MAX_HOLDING_DAYS):
         bar_position = entry_position + holding_offset
@@ -271,22 +347,12 @@ def simulate_signal_trade(
 
         bar = df.iloc[bar_position]
         # 寄り付きで水準を飛び越えた場合は、損切りは不利な寄り値で評価する。
-        if bar["Open"] <= stop_price:
-            exit_price, exit_reason = float(bar["Open"]), "stop_gap"
-        elif bar["Open"] >= target_price:
-            exit_price, exit_reason = float(bar["Open"]), "target_gap"
-        else:
-            stop_hit = bar["Low"] <= stop_price
-            target_hit = bar["High"] >= target_price
-            # 日足だけでは到達順を判定できないため、同日両方に触れたら損切りを先とする。
-            if stop_hit:
-                exit_price, exit_reason = stop_price, "stop"
-            elif target_hit:
-                exit_price, exit_reason = target_price, "target"
-            elif holding_offset == MAX_HOLDING_DAYS - 1:
-                exit_price, exit_reason = float(bar["Close"]), "time_exit"
-            else:
-                continue
+        exit_result = resolve_daily_exit(
+            bar, stop_price, target_price, holding_offset + 1
+        )
+        if exit_result is None:
+            continue
+        exit_price, exit_reason = exit_result
 
         cost_rate = cost_bps_per_side / 10000
         net_return = (
@@ -313,16 +379,16 @@ def resolve_daily_exit(
 ) -> Optional[tuple]:
     """日足OHLCで損切り・利確・期限決済を保守的に判定する。"""
     if bar["Open"] <= stop_price:
-        return float(bar["Open"]), "stop_gap"
+        return min(float(stop_price), round_tse_price(float(bar["Open"]), "down")), "stop_gap"
     if bar["Open"] >= target_price:
-        return float(bar["Open"]), "target_gap"
+        return max(float(target_price), round_tse_price(float(bar["Open"]), "down")), "target_gap"
 
     if bar["Low"] <= stop_price:
         return float(stop_price), "stop"
     if bar["High"] >= target_price:
         return float(target_price), "target"
     if holding_day >= MAX_HOLDING_DAYS:
-        return float(bar["Close"]), "time_exit"
+        return round_tse_price(float(bar["Close"]), "down"), "time_exit"
     return None
 
 
@@ -339,17 +405,25 @@ class PaperTradeStore:
         path: str,
         cost_bps_per_side: float = 5.0,
         shares_per_trade: int = DEFAULT_PAPER_LOT_SIZE,
+        initial_capital: float = DEFAULT_PAPER_INITIAL_CAPITAL,
+        max_positions: int = DEFAULT_PAPER_MAX_POSITIONS,
     ):
         if cost_bps_per_side < 0:
             raise ValueError("paper_cost_bps_per_side は0以上を指定してください。")
         if shares_per_trade <= 0:
             raise ValueError("paper_lot_size は1以上を指定してください。")
+        if initial_capital <= 0:
+            raise ValueError("paper_initial_capital は0より大きい値を指定してください。")
+        if max_positions <= 0:
+            raise ValueError("paper_max_positions は1以上を指定してください。")
         self.path = path
         self.cost_bps_per_side = float(cost_bps_per_side)
         self.shares_per_trade = int(shares_per_trade)
+        self.initial_capital = float(initial_capital)
+        self.max_positions = int(max_positions)
         self.connection = sqlite3.connect(path)
         self.connection.row_factory = sqlite3.Row
-        self.connection.execute(
+        self.connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS paper_trades (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -363,7 +437,7 @@ class PaperTradeStore:
                 stop_price REAL NOT NULL,
                 target_price REAL NOT NULL,
                 cost_bps_per_side REAL NOT NULL,
-                shares INTEGER NOT NULL DEFAULT 100,
+                shares INTEGER NOT NULL,
                 status TEXT NOT NULL,
                 skip_reason TEXT,
                 entry_date TEXT,
@@ -379,32 +453,48 @@ class PaperTradeStore:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 UNIQUE(ticker, signal_date)
-            )
+            );
+            CREATE TABLE IF NOT EXISTS paper_portfolio_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                initial_capital REAL NOT NULL,
+                max_positions INTEGER NOT NULL,
+                shares_per_trade INTEGER NOT NULL,
+                cost_bps_per_side REAL NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
-        columns = {
-            row["name"]
-            for row in self.connection.execute("PRAGMA table_info(paper_trades)").fetchall()
-        }
-        if "shares" not in columns:
-            # 旧台帳では未約定注文のみ新しい株数に切り替える。
-            # すでに約定済みの取引は当時の1株記録として維持する。
-            self.connection.execute(
-                "ALTER TABLE paper_trades ADD COLUMN shares INTEGER NOT NULL DEFAULT 1"
-            )
-            self.connection.execute(
-                "UPDATE paper_trades SET shares=? WHERE status='pending'",
-                (self.shares_per_trade,),
-            )
-        if "net_pnl_yen" not in columns:
-            self.connection.execute("ALTER TABLE paper_trades ADD COLUMN net_pnl_yen REAL")
         self.connection.execute(
             """
-            UPDATE paper_trades
-            SET net_pnl_yen=net_pnl_per_share * shares
-            WHERE status='closed' AND net_pnl_yen IS NULL AND net_pnl_per_share IS NOT NULL
-            """
+            INSERT OR IGNORE INTO paper_portfolio_config (
+                id, initial_capital, max_positions, shares_per_trade,
+                cost_bps_per_side, created_at
+            ) VALUES (1, ?, ?, ?, ?, ?)
+            """,
+            (
+                self.initial_capital,
+                self.max_positions,
+                self.shares_per_trade,
+                self.cost_bps_per_side,
+                self._now_iso(),
+            ),
         )
+        config = self.connection.execute(
+            "SELECT * FROM paper_portfolio_config WHERE id=1"
+        ).fetchone()
+        if (
+            not np.isclose(float(config["initial_capital"]), self.initial_capital)
+            or int(config["max_positions"]) != self.max_positions
+            or int(config["shares_per_trade"]) != self.shares_per_trade
+            or not np.isclose(
+                float(config["cost_bps_per_side"]), self.cost_bps_per_side
+            )
+        ):
+            self.connection.close()
+            raise ValueError(
+                "ペーパートレード台帳の設定と指定値が異なります。"
+                "初期資金・最大保有数・株数・コストを変える場合は、別の --paper-db を指定してください。"
+            )
         self.connection.commit()
 
     @staticmethod
@@ -413,21 +503,50 @@ class PaperTradeStore:
 
     def active_tickers(self) -> list:
         rows = self.connection.execute(
-            "SELECT DISTINCT ticker FROM paper_trades WHERE status IN ('pending', 'open')"
+            "SELECT DISTINCT ticker FROM paper_trades WHERE status IN ('pending', 'open') ORDER BY ticker"
         ).fetchall()
         return [row["ticker"] for row in rows]
 
-    def process_ticker(self, ticker: str, df: pd.DataFrame) -> int:
+    def available_cash(self) -> float:
+        """実現損益と保有中の買付代金から、現在の模擬余力を算出する。"""
+        realized = self.connection.execute(
+            "SELECT COALESCE(SUM(net_pnl_yen), 0) FROM paper_trades WHERE status='closed'"
+        ).fetchone()[0]
+        invested = self.connection.execute(
+            """
+            SELECT COALESCE(SUM(entry_price * shares * (1 + cost_bps_per_side / 10000.0)), 0)
+            FROM paper_trades WHERE status='open'
+            """
+        ).fetchone()[0]
+        return self.initial_capital + float(realized) - float(invested)
+
+    def open_position_count(self) -> int:
+        return int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM paper_trades WHERE status='open'"
+            ).fetchone()[0]
+        )
+
+    def process_ticker(
+        self,
+        ticker: str,
+        df: pd.DataFrame,
+        statuses: tuple = ("pending", "open"),
+    ) -> int:
         """未処理の日足だけを使って保留注文と建玉を更新する。更新件数を返す。"""
+        statuses = tuple(status for status in statuses if status in {"pending", "open"})
+        if not statuses:
+            return 0
         if df.empty:
             return 0
         latest_position = latest_completed_position(df)
         if latest_position is None:
             return 0
         completed_df = df.iloc[: latest_position + 1]
+        placeholders = ",".join("?" for _ in statuses)
         rows = self.connection.execute(
-            "SELECT * FROM paper_trades WHERE ticker = ? AND status IN ('pending', 'open')",
-            (ticker,),
+            f"SELECT * FROM paper_trades WHERE ticker = ? AND status IN ({placeholders}) ORDER BY signal_date, id",
+            (ticker, *statuses),
         ).fetchall()
         updates = 0
 
@@ -441,11 +560,8 @@ class PaperTradeStore:
 
                 now_iso = self._now_iso()
                 if status == "pending":
-                    if bar["Open"] <= trade["limit_price"]:
-                        entry_price = float(bar["Open"])
-                    elif bar["Low"] <= trade["limit_price"]:
-                        entry_price = float(trade["limit_price"])
-                    else:
+                    entry_price = buy_limit_fill_price(bar, float(trade["limit_price"]))
+                    if entry_price is None:
                         self.connection.execute(
                             "UPDATE paper_trades SET status='expired', last_processed_date=?, updated_at=? WHERE id=?",
                             (date_key, now_iso, trade["id"]),
@@ -453,15 +569,41 @@ class PaperTradeStore:
                         updates += 1
                         break
 
-                    stop_price = entry_price - float(trade["risk_per_share"])
-                    target_price = entry_price + float(trade["risk_per_share"]) * TAKE_PROFIT_R_MULTIPLE
-                    if stop_price <= 0:
+                    if self.open_position_count() >= self.max_positions:
+                        self.connection.execute(
+                            "UPDATE paper_trades SET status='skipped_capacity', skip_reason=?, last_processed_date=?, updated_at=? WHERE id=?",
+                            (
+                                f"最大同時保有数{self.max_positions}件に到達",
+                                date_key, now_iso, trade["id"],
+                            ),
+                        )
+                        updates += 1
+                        break
+                    cost_rate = float(trade["cost_bps_per_side"]) / 10000
+                    required_cash = entry_price * int(trade["shares"]) * (1 + cost_rate)
+                    if required_cash > self.available_cash() + 1e-8:
+                        self.connection.execute(
+                            "UPDATE paper_trades SET status='skipped_insufficient_cash', skip_reason=?, last_processed_date=?, updated_at=? WHERE id=?",
+                            (
+                                f"必要資金{required_cash:,.0f}円に対し余力不足",
+                                date_key, now_iso, trade["id"],
+                            ),
+                        )
+                        updates += 1
+                        break
+
+                    exit_plan = build_exit_plan(
+                        entry_price, float(trade["risk_per_share"])
+                    )
+                    if exit_plan is None:
                         self.connection.execute(
                             "UPDATE paper_trades SET status='invalid_fill', skip_reason=?, last_processed_date=?, updated_at=? WHERE id=?",
                             ("約定価格から計算した損切り価格が0以下", date_key, now_iso, trade["id"]),
                         )
                         updates += 1
                         break
+                    stop_price = exit_plan["stop"]
+                    target_price = exit_plan["target"]
                     exit_result = resolve_daily_exit(bar, stop_price, target_price, 1)
                     if exit_result is None:
                         self.connection.execute(
@@ -549,6 +691,46 @@ class PaperTradeStore:
         self.connection.commit()
         return updates
 
+    def process_active_data(self, frames: dict) -> int:
+        """全銘柄を日付順に処理し、先に決済、次に指値をコード順で判定する。"""
+        active_rows = self.connection.execute(
+            """
+            SELECT ticker, MIN(last_processed_date) AS first_unprocessed_after
+            FROM paper_trades WHERE status IN ('pending', 'open') GROUP BY ticker
+            """
+        ).fetchall()
+        completed_frames = {}
+        daily_events = {}
+        for active_row in active_rows:
+            ticker = active_row["ticker"]
+            df = frames.get(ticker)
+            if df is None or df.empty:
+                continue
+            latest_position = latest_completed_position(df)
+            if latest_position is None:
+                continue
+            completed_df = df.iloc[: latest_position + 1]
+            completed_frames[ticker] = completed_df
+            for position, bar_date in enumerate(completed_df.index):
+                date_key = trading_date_key(bar_date)
+                if date_key > active_row["first_unprocessed_after"]:
+                    daily_events.setdefault(date_key, {})[ticker] = position
+
+        updates = 0
+        # 数日分のデータをまとめて処理する場合も、その日の決済をすべて反映してから
+        # 翌日の指値を約定させ、資金と保有枠の判定に未来の状態を混ぜない。
+        for date_key in sorted(daily_events):
+            events = daily_events[date_key]
+            for status in ("open", "pending"):
+                for ticker in sorted(events):
+                    through_position = events[ticker]
+                    updates += self.process_ticker(
+                        ticker,
+                        completed_frames[ticker].iloc[: through_position + 1],
+                        statuses=(status,),
+                    )
+        return updates
+
     def record_signal(self, ticker: str, name: str, signal_date, signal_close: float, atr: float) -> bool:
         """当日の候補を指定株数の模擬注文として記録する。"""
         signal_date_key = trading_date_key(signal_date)
@@ -608,9 +790,28 @@ class PaperTradeStore:
                 f"平均損益率 {returns.mean():+.2%}/取引 | 実現損益合計 {realized_pnl_yen:+,.0f}円 | "
                 f"PF {profit_factor:.2f}"
             )
+        print(
+            f"模擬資金: 初期 {self.initial_capital:,.0f}円 | 余力 {self.available_cash():,.0f}円 | "
+            f"保有 {self.open_position_count()}/{self.max_positions}銘柄"
+        )
 
     def close(self) -> None:
         self.connection.close()
+
+
+def update_active_paper_trades(
+    paper_store: PaperTradeStore, verbose: bool = True
+) -> None:
+    """未決済・未約定の銘柄データを集め、日付順のペーパートレード更新を行う。"""
+    frames = {}
+    for ticker in paper_store.active_tickers():
+        time.sleep(0.2)
+        try:
+            frames[ticker] = fetch_and_calculate_indicators(ticker, period="1y")
+        except Exception as error:
+            if verbose:
+                print(f"ペーパートレード更新失敗 [{ticker}]: {error}")
+    paper_store.process_active_data(frames)
 
 
 def summarize_backtest(
@@ -732,7 +933,8 @@ def run_backtest(tickers: list, period: str, cost_bps_per_side: float) -> None:
         )
     print(
         "注意: 現在指定した銘柄だけの結果です。上場廃止銘柄を含む当時の銘柄一覧、"
-        "実際の注文板、価格刻み、税金は反映していません。"
+        "実際の注文板、銘柄区分ごとの正確な価格刻み、税金は反映していません。"
+        "注文水準は『その他の銘柄』向けの粗い呼値に丸める近似です。"
     )
 
 
@@ -1020,7 +1222,8 @@ def run_portfolio_backtest(
         print(f"資金曲線: {equity_path}\n取引一覧: {trades_path}")
     print(
         "注意: 現在指定した銘柄の履歴で、上場廃止銘柄を含む当時の全銘柄、"
-        "実際の注文板・価格刻み・税金・配当金は再現していません。約定順は日足OHLCによる近似です。"
+        "実際の注文板・銘柄区分ごとの正確な価格刻み・税金・配当金は再現していません。"
+        "注文水準は『その他の銘柄』向けの粗い呼値に丸める近似で、約定順は日足OHLCによります。"
     )
 
 
@@ -1069,6 +1272,8 @@ def run_screening(
 
     if verbose:
         print("株価データの取得と条件判定を開始します（数分かかります）...")
+    if paper_store is not None:
+        update_active_paper_trades(paper_store, verbose=verbose)
     for t, name in zip(tickers, names):
         # 実行環境の違いによるYahoo Financeからのアクセス遮断（429エラー等）を防ぐための意図的な待機
         time.sleep(0.2)
@@ -1082,9 +1287,6 @@ def run_screening(
                 continue
             completed_df = df.iloc[: latest_position + 1]
             latest = completed_df.iloc[-1]
-
-            if paper_store is not None:
-                paper_store.process_ticker(t, completed_df)
 
             if latest["Buy_Signal"]:
                 # 指値・損切り・利確の価格はシグナル日終値を基準にした参考値
@@ -1119,9 +1321,9 @@ def run_screening(
                 # AI判定用のテキストデータとしてリストに格納
                 buy_candidates.append(
                     f"・{name} ({t}) : 現在値 {latest['Close']:.1f}円 | "
-                    f"翌営業日参考指値（当日限り） {trade_plan['entry']:.1f}円 | "
-                    f"損切り目安 {trade_plan['stop']:.1f}円 | "
-                    f"利確目安 {trade_plan['target']:.1f}円 | "
+                    f"翌営業日参考指値（当日限り） {trade_plan['entry']:,.0f}円 | "
+                    f"損切り目安 {trade_plan['stop']:,.0f}円 | "
+                    f"利確目安 {trade_plan['target']:,.0f}円 | "
                     f"手仕舞い: 損切り・利確の先着、未到達なら{MAX_HOLDING_DAYS}営業日目の終値 | "
                     f"ATR{ATR_PERIOD} {latest['ATR14']:.2f}円 | "
                     f"25日線乖離 {kairi:+.2f}% | RSI {latest['RSI14']:.1f} | "
@@ -1257,13 +1459,16 @@ def run_daily_screening(
     paper_db_path: str = DEFAULT_PAPER_DB,
     paper_cost_bps_per_side: float = 5.0,
     paper_lot_size: int = DEFAULT_PAPER_LOT_SIZE,
+    paper_initial_capital: float = DEFAULT_PAPER_INITIAL_CAPITAL,
+    paper_max_positions: int = DEFAULT_PAPER_MAX_POSITIONS,
 ) -> None:
     print("--- 自動トレードシステム起動 ---")
     if not use_gemini:
         print("Gemini APIを使わず、候補一覧のみ出力します。")
     if paper_trading:
         print(
-            f"ペーパートレード記録を有効化します（実注文なし、1候補{paper_lot_size}株）: "
+            f"ペーパートレード記録を有効化します（実注文なし、1候補{paper_lot_size}株、"
+            f"初期資金{paper_initial_capital:,.0f}円、最大{paper_max_positions}銘柄保有）: "
             f"{paper_db_path}"
         )
 
@@ -1278,7 +1483,11 @@ def run_daily_screening(
     try:
         if paper_trading:
             paper_store = PaperTradeStore(
-                paper_db_path, paper_cost_bps_per_side, paper_lot_size
+                paper_db_path,
+                paper_cost_bps_per_side,
+                paper_lot_size,
+                paper_initial_capital,
+                paper_max_positions,
             )
 
         # ① まず全体のマクロ環境（日経平均）をチェック
@@ -1292,12 +1501,7 @@ def run_daily_screening(
             screening_result = "マクロ条件により、本日の新規買い候補は見送りました。"
             # 新規候補は停止しても、台帳にある注文・建玉の仮想決済は継続する。
             if paper_store is not None:
-                for ticker in paper_store.active_tickers():
-                    try:
-                        df = fetch_and_calculate_indicators(ticker, period="1y")
-                        paper_store.process_ticker(ticker, df)
-                    except Exception as error:
-                        print(f"ペーパートレード更新失敗 [{ticker}]: {error}")
+                update_active_paper_trades(paper_store)
 
         if not use_gemini:
             print(screening_result)
@@ -1432,6 +1636,18 @@ if __name__ == "__main__":
         default=DEFAULT_PAPER_LOT_SIZE,
         help="ペーパートレードの1候補あたり株数（既定: 100）",
     )
+    parser.add_argument(
+        "--paper-initial-capital",
+        type=float,
+        default=DEFAULT_PAPER_INITIAL_CAPITAL,
+        help="ペーパートレードの初期資金（円。既定: 1000万円）",
+    )
+    parser.add_argument(
+        "--paper-max-positions",
+        type=int,
+        default=DEFAULT_PAPER_MAX_POSITIONS,
+        help="ペーパートレードの最大同時保有銘柄数（既定: 5）",
+    )
     args = parser.parse_args()
 
     if args.backtest and args.portfolio_backtest:
@@ -1459,4 +1675,6 @@ if __name__ == "__main__":
             args.paper_db,
             args.paper_cost_bps_per_side,
             args.paper_lot_size,
+            args.paper_initial_capital,
+            args.paper_max_positions,
         )
