@@ -1,5 +1,9 @@
 name: Auto Trade Screening
 
+concurrency:
+  group: paper-trading-${{ github.ref }}
+  cancel-in-progress: false
+
 on:
   schedule:
     - cron: '17 20 * * 1-5' # 日本時間20:17に実行
@@ -20,14 +24,38 @@ jobs:
           python-version: '3.9'
           cache: 'pip' # ★ここを追加（pipのキャッシュを有効化）
 
+      - name: ペーパートレード台帳を復元
+        uses: actions/cache/restore@v4
+        id: restore-paper-ledger
+        with:
+          path: paper_trades.sqlite3
+          key: paper-ledger-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            paper-ledger-${{ github.ref_name }}-
+
       - name: 必要なライブラリのインストール
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: スクリーニングスクリプトの実行
+      - name: スクリーニングとペーパートレードの実行
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
-        run: python trading.py
+        run: python trading.py --paper-trading --use-gemini false
+
+      - name: ペーパートレード台帳をキャッシュに保存
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: paper_trades.sqlite3
+          key: ${{ steps.restore-paper-ledger.outputs.cache-primary-key }}
+
+      - name: 台帳をActions成果物として保存
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-trades-${{ github.run_number }}-${{ github.run_attempt }}
+          path: paper_trades.sqlite3
+          if-no-files-found: ignore
+          retention-days: 90
