@@ -5,9 +5,10 @@ concurrency:
   cancel-in-progress: false
 
 on:
-  schedule:
-    - cron: '17 20 * * 1-5' # 日本時間20:17に実行
-      timezone: 'Asia/Tokyo'
+  # Actionsの起動が不安定なので外部から一旦コメントアウト
+  #schedule:
+  #  - cron: '17 20 * * 1-5' # 日本時間20:17に実行
+  #    timezone: 'Asia/Tokyo'
   workflow_dispatch: # Actionsタブから手動で即時実行するための設定
 
 jobs:
