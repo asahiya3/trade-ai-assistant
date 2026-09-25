@@ -30,8 +30,10 @@ MIN_MEDIAN_TURNOVER_YEN = 200_000_000
 RSI_RECOVERY_LEVEL = 40
 RSI_ENTRY_MAX = 55
 TSE_TIMEZONE = ZoneInfo("Asia/Tokyo")
+TSE_TIMEZONE_NAME = "Asia/Tokyo"
 TSE_DAILY_BAR_CUTOFF = datetime_time(15, 35)
 DEFAULT_PAPER_DB = "paper_trades.sqlite3"
+DEFAULT_PAPER_LOT_SIZE = 100
 
 # ==========================================
 # 1. 初期設定：APIキーの読み込み
@@ -55,7 +57,9 @@ def latest_completed_position(df: pd.DataFrame, now: Optional[datetime] = None) 
 
     latest_timestamp = pd.Timestamp(df.index[-1])
     if latest_timestamp.tzinfo is not None:
-        latest_date = latest_timestamp.tz_convert(TSE_TIMEZONE).date()
+        # pandasの旧バージョンでは標準ライブラリZoneInfoを直接渡すと
+        # _localize_tsoからAttributeErrorが出ることがあるため、IANA名で変換する。
+        latest_date = latest_timestamp.tz_convert(TSE_TIMEZONE_NAME).date()
     else:
         latest_date = latest_timestamp.date()
 
@@ -330,11 +334,19 @@ def trading_date_key(value) -> str:
 class PaperTradeStore:
     """実注文を出さず、候補の翌日指値・保有・決済をSQLiteに記録する。"""
 
-    def __init__(self, path: str, cost_bps_per_side: float = 5.0):
+    def __init__(
+        self,
+        path: str,
+        cost_bps_per_side: float = 5.0,
+        shares_per_trade: int = DEFAULT_PAPER_LOT_SIZE,
+    ):
         if cost_bps_per_side < 0:
             raise ValueError("paper_cost_bps_per_side は0以上を指定してください。")
+        if shares_per_trade <= 0:
+            raise ValueError("paper_lot_size は1以上を指定してください。")
         self.path = path
         self.cost_bps_per_side = float(cost_bps_per_side)
+        self.shares_per_trade = int(shares_per_trade)
         self.connection = sqlite3.connect(path)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute(
@@ -351,6 +363,7 @@ class PaperTradeStore:
                 stop_price REAL NOT NULL,
                 target_price REAL NOT NULL,
                 cost_bps_per_side REAL NOT NULL,
+                shares INTEGER NOT NULL DEFAULT 100,
                 status TEXT NOT NULL,
                 skip_reason TEXT,
                 entry_date TEXT,
@@ -360,12 +373,36 @@ class PaperTradeStore:
                 exit_reason TEXT,
                 net_return REAL,
                 net_pnl_per_share REAL,
+                net_pnl_yen REAL,
                 holding_days INTEGER NOT NULL DEFAULT 0,
                 last_processed_date TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 UNIQUE(ticker, signal_date)
             )
+            """
+        )
+        columns = {
+            row["name"]
+            for row in self.connection.execute("PRAGMA table_info(paper_trades)").fetchall()
+        }
+        if "shares" not in columns:
+            # 旧台帳では未約定注文のみ新しい株数に切り替える。
+            # すでに約定済みの取引は当時の1株記録として維持する。
+            self.connection.execute(
+                "ALTER TABLE paper_trades ADD COLUMN shares INTEGER NOT NULL DEFAULT 1"
+            )
+            self.connection.execute(
+                "UPDATE paper_trades SET shares=? WHERE status='pending'",
+                (self.shares_per_trade,),
+            )
+        if "net_pnl_yen" not in columns:
+            self.connection.execute("ALTER TABLE paper_trades ADD COLUMN net_pnl_yen REAL")
+        self.connection.execute(
+            """
+            UPDATE paper_trades
+            SET net_pnl_yen=net_pnl_per_share * shares
+            WHERE status='closed' AND net_pnl_yen IS NULL AND net_pnl_per_share IS NOT NULL
             """
         )
         self.connection.commit()
@@ -457,12 +494,14 @@ class PaperTradeStore:
                             UPDATE paper_trades
                             SET status='closed', entry_date=?, entry_price=?, stop_price=?, target_price=?,
                                 exit_date=?, exit_price=?, exit_reason=?, net_return=?, net_pnl_per_share=?,
+                                net_pnl_yen=?,
                                 holding_days=1, last_processed_date=?, updated_at=?
                             WHERE id=?
                             """,
                             (
                                 date_key, entry_price, stop_price, target_price, date_key, exit_price,
-                                exit_reason, net_pnl / entry_price, net_pnl, date_key, now_iso, trade["id"],
+                                exit_reason, net_pnl / entry_price, net_pnl,
+                                net_pnl * int(trade["shares"]), date_key, now_iso, trade["id"],
                             ),
                         )
                         status = "closed"
@@ -495,11 +534,12 @@ class PaperTradeStore:
                     """
                     UPDATE paper_trades
                     SET status='closed', exit_date=?, exit_price=?, exit_reason=?, net_return=?,
-                        net_pnl_per_share=?, holding_days=?, last_processed_date=?, updated_at=?
+                        net_pnl_per_share=?, net_pnl_yen=?, holding_days=?, last_processed_date=?, updated_at=?
                     WHERE id=?
                     """,
                     (
                         date_key, exit_price, exit_reason, net_pnl / entry_price, net_pnl,
+                        net_pnl * int(trade["shares"]),
                         next_holding_day, date_key, now_iso, trade["id"],
                     ),
                 )
@@ -510,7 +550,7 @@ class PaperTradeStore:
         return updates
 
     def record_signal(self, ticker: str, name: str, signal_date, signal_close: float, atr: float) -> bool:
-        """当日の候補を1株単位の模擬注文として記録する。"""
+        """当日の候補を指定株数の模擬注文として記録する。"""
         signal_date_key = trading_date_key(signal_date)
         plan = build_trade_plan(signal_close, atr)
         if plan is None:
@@ -533,14 +573,15 @@ class PaperTradeStore:
             """
             INSERT INTO paper_trades (
                 ticker, name, signal_date, signal_close, atr, limit_price, risk_per_share,
-                stop_price, target_price, cost_bps_per_side, status, skip_reason,
+                stop_price, target_price, cost_bps_per_side, shares, status, skip_reason,
                 last_processed_date, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ticker, name, signal_date_key, float(signal_close), float(atr), float(plan["entry"]),
                 float(plan["risk_per_share"]), float(plan["stop"]), float(plan["target"]),
-                self.cost_bps_per_side, status, skip_reason, signal_date_key, now_iso, now_iso,
+                self.cost_bps_per_side, self.shares_per_trade, status, skip_reason,
+                signal_date_key, now_iso, now_iso,
             ),
         )
         self.connection.commit()
@@ -553,16 +594,19 @@ class PaperTradeStore:
         details = " / ".join(f"{row['status']}={row['count']}" for row in rows) or "記録なし"
         print(f"ペーパートレード台帳 ({self.path}): {details}")
         closed_rows = self.connection.execute(
-            "SELECT net_return FROM paper_trades WHERE status='closed' AND net_return IS NOT NULL"
+            "SELECT net_return, net_pnl_yen FROM paper_trades "
+            "WHERE status='closed' AND net_return IS NOT NULL"
         ).fetchall()
         if closed_rows:
             returns = np.asarray([row["net_return"] for row in closed_rows], dtype=float)
+            realized_pnl_yen = sum(float(row["net_pnl_yen"] or 0.0) for row in closed_rows)
             wins = returns[returns > 0]
             losses = returns[returns < 0]
             profit_factor = wins.sum() / abs(losses.sum()) if losses.size else np.inf
             print(
-                f"模擬完了取引（各1株）: {len(returns)}件 | 勝率 {len(wins) / len(returns):.1%} | "
-                f"平均損益 {returns.mean():+.2%}/取引 | PF {profit_factor:.2f}"
+                f"模擬完了取引: {len(returns)}件 | 勝率 {len(wins) / len(returns):.1%} | "
+                f"平均損益率 {returns.mean():+.2%}/取引 | 実現損益合計 {realized_pnl_yen:+,.0f}円 | "
+                f"PF {profit_factor:.2f}"
             )
 
     def close(self) -> None:
@@ -1212,12 +1256,16 @@ def run_daily_screening(
     paper_trading: bool = False,
     paper_db_path: str = DEFAULT_PAPER_DB,
     paper_cost_bps_per_side: float = 5.0,
+    paper_lot_size: int = DEFAULT_PAPER_LOT_SIZE,
 ) -> None:
     print("--- 自動トレードシステム起動 ---")
     if not use_gemini:
         print("Gemini APIを使わず、候補一覧のみ出力します。")
     if paper_trading:
-        print(f"ペーパートレード記録を有効化します（実注文なし）: {paper_db_path}")
+        print(
+            f"ペーパートレード記録を有効化します（実注文なし、1候補{paper_lot_size}株）: "
+            f"{paper_db_path}"
+        )
 
     if use_gemini and not os.environ.get("GEMINI_API_KEY"):
         error_msg = "エラー: APIキーが設定されていません。.envファイルを確認してください。"
@@ -1229,7 +1277,9 @@ def run_daily_screening(
     
     try:
         if paper_trading:
-            paper_store = PaperTradeStore(paper_db_path, paper_cost_bps_per_side)
+            paper_store = PaperTradeStore(
+                paper_db_path, paper_cost_bps_per_side, paper_lot_size
+            )
 
         # ① まず全体のマクロ環境（日経平均）をチェック
         is_good_trend, macro_msg = check_macro_environment()
@@ -1376,6 +1426,12 @@ if __name__ == "__main__":
         default=5.0,
         help="ペーパートレードの片道コスト仮定（bps。既定: 5）",
     )
+    parser.add_argument(
+        "--paper-lot-size",
+        type=int,
+        default=DEFAULT_PAPER_LOT_SIZE,
+        help="ペーパートレードの1候補あたり株数（既定: 100）",
+    )
     args = parser.parse_args()
 
     if args.backtest and args.portfolio_backtest:
@@ -1402,4 +1458,5 @@ if __name__ == "__main__":
             args.paper_trading,
             args.paper_db,
             args.paper_cost_bps_per_side,
+            args.paper_lot_size,
         )

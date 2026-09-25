@@ -42,7 +42,7 @@ jobs:
         env:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
-        run: python trading.py --paper-trading --use-gemini false
+        run: python trading.py --paper-trading --paper-lot-size 100 --use-gemini false
 
       - name: ペーパートレード台帳をキャッシュに保存
         if: always()
