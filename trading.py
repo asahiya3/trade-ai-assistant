@@ -6,57 +6,44 @@ import pandas as pd
 import yfinance as yf
 import time
 import requests
-from datetime import datetime, time as datetime_time
+from datetime import datetime
 from typing import Optional
-from zoneinfo import ZoneInfo
-from bs4 import BeautifulSoup
-from urllib.parse import urljoin
 from dotenv import load_dotenv
 from google import genai
+from trading_common import (
+    ATR_PERIOD,
+    MIN_MEDIAN_TURNOVER_YEN,
+    TSE_DAILY_BAR_CUTOFF,
+    TSE_OTHER_STOCK_TICKS,
+    TSE_TIMEZONE,
+    TSE_TIMEZONE_NAME,
+    add_common_indicators,
+    buy_limit_fill_price,
+    fetch_adjusted_daily_bars,
+    fetch_jpx_stock_universe,
+    latest_completed_position,
+    round_tse_price,
+    trading_date_key,
+    tse_tick_size,
+)
 
 # ==========================================
 # 売買ルール（バックテスト前の仮設定）
 # ==========================================
 # シグナル当日の終値から0.5%下を、翌営業日の買い指値の目安にする。
 ENTRY_LIMIT_DISCOUNT = 0.005
-ATR_PERIOD = 14
 STOP_ATR_MULTIPLIER = 1.5
 # 勝率と損益期待値の両方を比較した結果の利確幅。勝率だけでなくPF・平均損益も継続確認する。
 TAKE_PROFIT_R_MULTIPLE = 0.75
 MAX_HOLDING_DAYS = 10
 # 20日中央値の売買代金が2億円/日未満の銘柄は流動性不足として除外。
 # 想定注文額・許容スリッページに合わせてバックテストで調整する。
-MIN_MEDIAN_TURNOVER_YEN = 200_000_000
 RSI_RECOVERY_LEVEL = 40
 RSI_ENTRY_MAX = 55
-TSE_TIMEZONE = ZoneInfo("Asia/Tokyo")
-TSE_TIMEZONE_NAME = "Asia/Tokyo"
-TSE_DAILY_BAR_CUTOFF = datetime_time(15, 35)
 DEFAULT_PAPER_DB = "paper_trades.sqlite3"
 DEFAULT_PAPER_LOT_SIZE = 100
 DEFAULT_PAPER_INITIAL_CAPITAL = 10_000_000
 DEFAULT_PAPER_MAX_POSITIONS = 5
-
-# TOPIX500銘柄にはより細かい呼値が適用される場合があります。
-# 全銘柄で共通に使える「その他の銘柄」の呼値を採用し、合法な価格に保守的に丸めます。
-# JPXの制度変更予定（2027-03-01）後はこの表の見直しが必要です。
-TSE_OTHER_STOCK_TICKS = (
-    (1_000, 1),
-    (5_000, 5),
-    (10_000, 10),
-    (30_000, 10),
-    (50_000, 50),
-    (100_000, 100),
-    (300_000, 100),
-    (500_000, 500),
-    (1_000_000, 1_000),
-    (3_000_000, 1_000),
-    (5_000_000, 5_000),
-    (10_000_000, 10_000),
-    (30_000_000, 10_000),
-    (50_000_000, 50_000),
-    (float("inf"), 100_000),
-)
 
 # ==========================================
 # 1. 初期設定：APIキーの読み込み
@@ -67,30 +54,6 @@ load_dotenv()
 # ==========================================
 # 2. マクロ環境（日経平均）のトレンド判定
 # ==========================================
-def latest_completed_position(df: pd.DataFrame, now: Optional[datetime] = None) -> Optional[int]:
-    """場中に取得した当日足を除き、確定済みの最新日足位置を返す。"""
-    if df.empty:
-        return None
-
-    now = now or datetime.now(TSE_TIMEZONE)
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=TSE_TIMEZONE)
-    else:
-        now = now.astimezone(TSE_TIMEZONE)
-
-    latest_timestamp = pd.Timestamp(df.index[-1])
-    if latest_timestamp.tzinfo is not None:
-        # pandasの旧バージョンでは標準ライブラリZoneInfoを直接渡すと
-        # _localize_tsoからAttributeErrorが出ることがあるため、IANA名で変換する。
-        latest_date = latest_timestamp.tz_convert(TSE_TIMEZONE_NAME).date()
-    else:
-        latest_date = latest_timestamp.date()
-
-    if latest_date == now.date() and now.time() < TSE_DAILY_BAR_CUTOFF:
-        return len(df) - 2 if len(df) >= 2 else None
-    return len(df) - 1
-
-
 def check_macro_environment(verbose: bool = True):
     """日経平均株価が25日移動平均線を上回っているか確認する（暴落相場の警戒）"""
     if verbose:
@@ -128,50 +91,8 @@ def check_macro_environment(verbose: bool = True):
 # ==========================================
 def fetch_and_calculate_indicators(ticker_symbol: str, period: str = "1y") -> pd.DataFrame:
     """指定した銘柄の株価データを取得し、各種テクニカル指標と売買シグナルを計算する"""
-    ticker = yf.Ticker(ticker_symbol)
-    # テクニカル計算とバックテストで分割・配当による不連続を減らすため、調整後価格を明示
-    df = ticker.history(period=period, auto_adjust=True)
-
-    if df.empty:
-        raise ValueError(f"データが取得できませんでした: {ticker_symbol}")
-
-    # 移動平均線（SMA）の計算
-    df["SMA5"] = df["Close"].rolling(window=5).mean()
-    df["SMA25"] = df["Close"].rolling(window=25).mean()
-    df["SMA75"] = df["Close"].rolling(window=75).mean()
-
-    # RSI(14)の計算（ワイルダーの定義に基づく指数平滑移動平均を使用）
-    diff = df["Close"].diff()
-    gain = diff.clip(lower=0)
-    loss = -diff.clip(upper=0)
-    rsi_period = 14
-    avg_gain = gain.ewm(alpha=1 / rsi_period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1 / rsi_period, adjust=False).mean()
-    rs = avg_gain / avg_loss
-    df["RSI14"] = 100 - (100 / (1 + rs))
-
-    # ATR(14)：損切り幅を銘柄ごとの値動きに合わせるために使用
-    previous_close = df["Close"].shift(1)
-    true_range = pd.concat(
-        [
-            df["High"] - df["Low"],
-            (df["High"] - previous_close).abs(),
-            (df["Low"] - previous_close).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-    df["ATR14"] = true_range.ewm(
-        alpha=1 / ATR_PERIOD, adjust=False, min_periods=ATR_PERIOD
-    ).mean()
-    
-    # 5日平均出来高（従来条件との比較用）、20日中央値売買代金、値幅率
-    df["Vol_SMA5"] = df["Volume"].rolling(window=5).mean()
-    df["Turnover_Median20"] = (df["Close"] * df["Volume"]).rolling(window=20).median()
-    df["Daily_Range_Pct"] = ((df["High"] - df["Low"]) / df["Close"]).rolling(window=5).mean()
-    intraday_range = df["High"] - df["Low"]
-    df["Close_Location"] = ((df["Close"] - df["Low"]) / intraday_range).where(
-        intraday_range > 0
-    )
+    # 分割・配当調整後の価格を取得し、両戦略で共通の指標を追加する。
+    df = add_common_indicators(fetch_adjusted_daily_bars(ticker_symbol, period))
 
     # 前日のデータを取得（トレンド判定・窓開け暴落判定用）
     sma25_yesterday = df["SMA25"].shift(1)
@@ -237,36 +158,6 @@ def fetch_and_calculate_indicators(ticker_symbol: str, period: str = "1y") -> pd
     return df
 
 
-def tse_tick_size(price: float) -> int:
-    """価格水準に応じた、その他の東証内国株の呼値を返す。"""
-    for upper_bound, tick_size in TSE_OTHER_STOCK_TICKS:
-        if price <= upper_bound:
-            return tick_size
-    return TSE_OTHER_STOCK_TICKS[-1][1]
-
-
-def round_tse_price(price: float, direction: str = "down") -> float:
-    """JPX「その他の銘柄」の呼値で価格を上または下に丸める。"""
-    if not np.isfinite(price) or price <= 0:
-        raise ValueError("価格は有限の正数で指定してください。")
-    if direction not in {"down", "up"}:
-        raise ValueError("direction は 'down' または 'up' を指定してください。")
-
-    candidate = float(price)
-    # 丸めた結果が別価格帯に移った場合も、その価格帯で有効な刻みに合わせる。
-    for _ in range(4):
-        tick_size = tse_tick_size(candidate)
-        units = candidate / tick_size
-        rounded = (
-            np.floor(units + 1e-10) if direction == "down" else np.ceil(units - 1e-10)
-        ) * tick_size
-        rounded = float(rounded)
-        if tse_tick_size(rounded) == tick_size:
-            return rounded
-        candidate = rounded
-    return float(rounded)
-
-
 def build_exit_plan(entry_price: float, risk_per_share: float) -> Optional[dict]:
     """約定価格とATRリスクから、呼値に沿った損切り・利確価格を作る。"""
     if (
@@ -284,17 +175,6 @@ def build_exit_plan(entry_price: float, risk_per_share: float) -> Optional[dict]
         entry_price + actual_risk * TAKE_PROFIT_R_MULTIPLE, "up"
     )
     return {"stop": stop, "target": target, "risk_per_share": actual_risk}
-
-
-def buy_limit_fill_price(bar: pd.Series, limit_price: float) -> Optional[float]:
-    """日足OHLC上で買い指値が約定したとみなす価格を呼値に合わせて返す。"""
-    if bar["Open"] <= limit_price:
-        rounded_open = round_tse_price(float(bar["Open"]), "up")
-        if rounded_open <= limit_price:
-            return rounded_open
-    if bar["Low"] <= limit_price:
-        return float(limit_price)
-    return None
 
 
 def build_trade_plan(signal_close: float, atr: float) -> Optional[dict]:
@@ -390,11 +270,6 @@ def resolve_daily_exit(
     if holding_day >= MAX_HOLDING_DAYS:
         return round_tse_price(float(bar["Close"]), "down"), "time_exit"
     return None
-
-
-def trading_date_key(value) -> str:
-    """日足インデックスをSQLiteで扱うYYYY-MM-DD形式に変換する。"""
-    return pd.Timestamp(value).date().isoformat()
 
 
 class PaperTradeStore:
@@ -800,17 +675,20 @@ class PaperTradeStore:
 
 
 def update_active_paper_trades(
-    paper_store: PaperTradeStore, verbose: bool = True
+    paper_store: PaperTradeStore,
+    verbose: bool = True,
+    frames: Optional[dict] = None,
 ) -> None:
     """未決済・未約定の銘柄データを集め、日付順のペーパートレード更新を行う。"""
-    frames = {}
-    for ticker in paper_store.active_tickers():
-        time.sleep(0.2)
-        try:
-            frames[ticker] = fetch_and_calculate_indicators(ticker, period="1y")
-        except Exception as error:
-            if verbose:
-                print(f"ペーパートレード更新失敗 [{ticker}]: {error}")
+    if frames is None:
+        frames = {}
+        for ticker in paper_store.active_tickers():
+            time.sleep(0.2)
+            try:
+                frames[ticker] = fetch_and_calculate_indicators(ticker, period="1y")
+            except Exception as error:
+                if verbose:
+                    print(f"ペーパートレード更新失敗 [{ticker}]: {error}")
     paper_store.process_active_data(frames)
 
 
@@ -1230,38 +1108,13 @@ def run_portfolio_backtest(
 def run_screening(
     verbose: bool = True,
     paper_store: Optional[PaperTradeStore] = None,
+    universe: Optional[list[tuple[str, str]]] = None,
+    frames: Optional[dict] = None,
 ):
-    """JPXから最新の銘柄一覧を取得し、全銘柄に対して2段階スクリーニングを実行する"""
-    # JPXの公式サイトから上場銘柄一覧のExcelファイルを動的にスクレイピングして取得
-    page_url = "https://www.jpx.co.jp/markets/statistics-equities/misc/01.html"
-    response = requests.get(page_url)
-    response.raise_for_status()
-    soup = BeautifulSoup(response.text, "html.parser")
-    excel_url = None
-
-    for link in soup.find_all("a", href=True):
-        href = link["href"]
-        if href.endswith(".xls") or href.endswith(".xlsx"):
-            excel_url = urljoin(page_url, href)
-            break
-
-    if excel_url is None:
-        raise RuntimeError("上場銘柄一覧のExcelファイルが見つかりません。")
-
-    if verbose:
-        print("JPXから銘柄一覧を取得中...")
-    df_jpx = pd.read_excel(excel_url, sheet_name=0)
-
-    # 対象外とする市場や商品のカテゴリ（ETFや外国株などを除外）
-    exclude_categories = [
-        "ETF・ETN", "REIT・ベンチャーファンド・カントリーファンド・インフラファンド", "PRO Market", "プライム（外国株式）", "グロース（外国株式）", "スタンダード（外国株式）", "出資証券"
-    ]
-    df_filtered = df_jpx[~df_jpx["市場・商品区分"].isin(exclude_categories)].copy()
-    
-    # yfinance用のティッカーシンボル（末尾に.Tをつける）を作成
-    df_filtered["コード"] = df_filtered["コード"].astype(str) + ".T"
-    tickers = df_filtered["コード"].tolist()
-    names = df_filtered["銘柄名"].tolist()
+    """JPX上場銘柄一覧を使い、全銘柄に対して2段階スクリーニングを実行する"""
+    universe = universe if universe is not None else fetch_jpx_stock_universe(verbose=verbose)
+    tickers = [ticker for ticker, _ in universe]
+    names = [name for _, name in universe]
 
     if verbose:
         print(f"スクリーニング対象銘柄数: {len(tickers)}件")
@@ -1273,15 +1126,18 @@ def run_screening(
     if verbose:
         print("株価データの取得と条件判定を開始します（数分かかります）...")
     if paper_store is not None:
-        update_active_paper_trades(paper_store, verbose=verbose)
+        update_active_paper_trades(paper_store, verbose=verbose, frames=frames)
     for t, name in zip(tickers, names):
-        # 実行環境の違いによるYahoo Financeからのアクセス遮断（429エラー等）を防ぐための意図的な待機
-        time.sleep(0.2)
+        if frames is None:
+            # 単体実行時はYahoo Financeからのアクセス遮断（429エラー等）を避ける。
+            time.sleep(0.2)
         
         try:
             index += 1
             # 第1段階：テクニカル指標の計算とシグナル判定
-            df = fetch_and_calculate_indicators(t, period="1y")
+            df = frames.get(t) if frames is not None else fetch_and_calculate_indicators(t, period="1y")
+            if df is None or df.empty:
+                continue
             latest_position = latest_completed_position(df)
             if latest_position is None:
                 continue
@@ -1297,6 +1153,9 @@ def run_screening(
                 # ==========================================
                 # 第2段階：ファンダメンタルズ（ROE）の追加テスト
                 # ==========================================
+                if frames is not None:
+                    # 共有取得時も候補ごとの企業情報照会を連続させない。
+                    time.sleep(0.2)
                 ticker_obj = yf.Ticker(t)
                 info = ticker_obj.info
                 roe = info.get('returnOnEquity', None)

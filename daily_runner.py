@@ -1,0 +1,346 @@
+"""RSI・レンジ反発・ローソク足の各戦略を共通の日足データで実行する入口。"""
+
+import argparse
+import re
+import time
+from typing import Optional
+
+from candlestick_trading import (
+    DEFAULT_CANDLESTICK_PAPER_DB,
+    CandlestickPaperLedger,
+    run_screening as run_candlestick_screening,
+)
+from range_trading import (
+    DEFAULT_COST_BPS_PER_SIDE,
+    DEFAULT_RANGE_PAPER_DB,
+    RangePaperLedger,
+    run_screening as run_range_screening,
+)
+from trading import (
+    DEFAULT_PAPER_DB,
+    DEFAULT_PAPER_INITIAL_CAPITAL,
+    DEFAULT_PAPER_LOT_SIZE,
+    DEFAULT_PAPER_MAX_POSITIONS,
+    PaperTradeStore,
+    check_macro_environment,
+    fetch_and_calculate_indicators,
+    run_screening as run_rsi_screening,
+    send_line_message,
+    update_active_paper_trades as update_rsi_paper_trades,
+)
+from trading_common import DEFAULT_MIN_MEDIAN_TURNOVER_YEN, fetch_jpx_stock_universe
+
+
+def _unique_tickers(universe: list[tuple[str, str]]) -> list[str]:
+    return list(dict.fromkeys(ticker for ticker, _ in universe))
+
+
+def _candidate_lines(report: str, heading: str) -> list[str]:
+    """指定した見出し配下の候補行だけを取り出す。"""
+    lines = report.splitlines()
+    try:
+        start = lines.index(heading) + 1
+    except ValueError:
+        return []
+
+    candidates = []
+    for line in lines[start:]:
+        if line.startswith("【"):
+            break
+        if line.startswith("・") and "(" in line and ")" in line:
+            candidates.append(line)
+    return candidates
+
+
+def _candidate_liquidity(line: str) -> float:
+    """候補行に記載された20日中央値売買代金（億円/日）を返す。"""
+    match = re.search(r"20日中央値売買代金\s+([\d,.]+)億円/日", line)
+    if not match:
+        return 0.0
+    try:
+        return float(match.group(1).replace(",", ""))
+    except ValueError:
+        return 0.0
+
+
+def _ticker_from_candidate(line: str) -> str:
+    match = re.search(r"\(([^)]+)\)", line)
+    return match.group(1) if match else line
+
+
+def _rank_by_liquidity(lines: list[str]) -> list[str]:
+    """売買代金の大きい候補から通知する（勝率の順位付けではない）。"""
+    return sorted(lines, key=lambda line: (-_candidate_liquidity(line), _ticker_from_candidate(line)))
+
+
+def _count_section_candidates(report: str, heading: str) -> int:
+    return len(_candidate_lines(report, heading))
+
+
+def build_line_notification(
+    rsi_report: str,
+    range_report: str,
+    candlestick_report: str,
+    max_candidates_per_strategy: int = 3,
+) -> str:
+    """候補総数と各戦略の流動性上位候補をまとめたLINE通知を作る。"""
+    strategies = [
+        ("RSI回復・押し目", rsi_report, "【本日のRSI回復・押し目候補銘柄】"),
+        ("レンジ下限・反発", range_report, "【本日のレンジ下限・反発候補銘柄】"),
+        ("ローソク足", candlestick_report, "【本日のローソク足買い候補】"),
+    ]
+    sections = ["【本日のスクリーニング結果】"]
+    for label, report, heading in strategies:
+        candidates = _candidate_lines(report, heading)
+        sections.append(f"\n【{label}】候補 {len(candidates)}件")
+        if not candidates:
+            if "マクロ条件により" in report:
+                sections.append("日経平均の条件により新規買いを見送り")
+            else:
+                sections.append("候補なし")
+            continue
+        ranked = _rank_by_liquidity(candidates)
+        shown = ranked[:max_candidates_per_strategy]
+        sections.append(
+            f"売買代金上位{len(shown)}件（勝率ランキングではありません）"
+        )
+        sections.extend(shown)
+        if len(candidates) > len(shown):
+            sections.append(f"ほか{len(candidates) - len(shown)}件はGitHub Actionsログを確認してください。")
+
+    bearish_heading = "【弱気パターン・新規買い見送り候補】"
+    bearish_count = _count_section_candidates(candlestick_report, bearish_heading)
+    if bearish_count:
+        sections.append(f"\nローソク足の弱気パターン警告: {bearish_count}銘柄（詳細はActionsログ）")
+    sections.append(
+        "\n参考情報です。掲載候補の売買代金は順位付けに使っていますが、"
+        "勝率や利益を保証するものではありません。"
+    )
+    return "\n".join(sections)
+
+
+def run_daily(
+    *,
+    tickers: Optional[list[str]] = None,
+    period: str = "1y",
+    max_tickers: Optional[int] = None,
+    min_median_turnover_yen: float = DEFAULT_MIN_MEDIAN_TURNOVER_YEN,
+    paper_trading: bool = False,
+    rsi_paper_db: str = DEFAULT_PAPER_DB,
+    range_paper_db: str = DEFAULT_RANGE_PAPER_DB,
+    candlestick_paper_db: str = DEFAULT_CANDLESTICK_PAPER_DB,
+    paper_cost_bps_per_side: float = DEFAULT_COST_BPS_PER_SIDE,
+    paper_lot_size: int = DEFAULT_PAPER_LOT_SIZE,
+    paper_initial_capital: float = DEFAULT_PAPER_INITIAL_CAPITAL,
+    paper_max_positions: int = DEFAULT_PAPER_MAX_POSITIONS,
+) -> tuple[str, str, str]:
+    """銘柄一覧と株価履歴を一度用意し、3戦略へ同じDataFrameを渡す。"""
+    if max_tickers is not None and max_tickers <= 0:
+        raise ValueError("max_tickers は1以上を指定してください。")
+
+    if tickers:
+        scan_universe = [(ticker, ticker) for ticker in dict.fromkeys(tickers)]
+    else:
+        scan_universe = fetch_jpx_stock_universe(verbose=True)
+    if max_tickers is not None:
+        scan_universe = scan_universe[:max_tickers]
+
+    rsi_ledger = None
+    range_ledger = None
+    candlestick_ledger = None
+    if paper_trading:
+        rsi_ledger = PaperTradeStore(
+            rsi_paper_db,
+            cost_bps_per_side=paper_cost_bps_per_side,
+            shares_per_trade=paper_lot_size,
+            initial_capital=paper_initial_capital,
+            max_positions=paper_max_positions,
+        )
+        range_ledger = RangePaperLedger(
+            range_paper_db,
+            cost_bps_per_side=paper_cost_bps_per_side,
+            shares_per_trade=paper_lot_size,
+            initial_capital=paper_initial_capital,
+            max_positions=paper_max_positions,
+        )
+        candlestick_ledger = CandlestickPaperLedger(
+            candlestick_paper_db,
+            cost_bps_per_side=paper_cost_bps_per_side,
+            shares_per_trade=paper_lot_size,
+            initial_capital=paper_initial_capital,
+            max_positions=paper_max_positions,
+        )
+
+    try:
+        # 既存の建玉・未約定注文は、今回の候補抽出対象外でも日足を更新する。
+        fetch_universe = list(scan_universe)
+        if rsi_ledger is not None:
+            names = {ticker: name for ticker, name in fetch_universe}
+            active_tickers = (
+                set(rsi_ledger.active_tickers())
+                | set(range_ledger.active_tickers())
+                | set(candlestick_ledger.active_tickers())
+            )
+            fetch_universe.extend(
+                (ticker, names.get(ticker, ticker))
+                for ticker in sorted(active_tickers - set(names))
+            )
+
+        unique_tickers = _unique_tickers(fetch_universe)
+        print(f"共通株価取得: {len(unique_tickers)}銘柄、期間={period}")
+        frames = {}
+        error_count = 0
+        for index, ticker in enumerate(unique_tickers, start=1):
+            if index > 1:
+                time.sleep(0.2)
+            try:
+                # RSI用指標もここで計算し、そのままレンジ戦略にも共有する。
+                frames[ticker] = fetch_and_calculate_indicators(ticker, period=period)
+            except Exception as error:
+                error_count += 1
+                if error_count <= 5:
+                    print(f"⚠️ [{ticker}] 共通株価データ取得に失敗: {error}")
+        print(
+            f"共通株価取得完了: 成功 {len(frames)}銘柄 / 失敗 {error_count}銘柄。"
+            "失敗銘柄は3戦略のスクリーニングと台帳更新から除外します。"
+        )
+
+        market_is_favorable, macro_report = check_macro_environment()
+        print(f"\n{macro_report}\n")
+        print("\n--- RSI回復・押し目戦略 ---")
+        if market_is_favorable:
+            rsi_report = run_rsi_screening(
+                verbose=True,
+                paper_store=rsi_ledger,
+                universe=scan_universe,
+                frames=frames,
+            )
+        else:
+            # trading.py と同様、日経平均が25日線を下回る日は新規候補を出さず、
+            # 既存の模擬注文と建玉だけ更新する。
+            if rsi_ledger is not None:
+                update_rsi_paper_trades(rsi_ledger, verbose=True, frames=frames)
+            rsi_report = "マクロ条件により、本日の新規買い候補は見送りました。"
+        print(rsi_report)
+
+        print("\n--- レンジ下限・反発戦略 ---")
+        range_report = run_range_screening(
+            paper_ledger=range_ledger,
+            period=period,
+            min_median_turnover_yen=min_median_turnover_yen,
+            verbose=True,
+            universe=scan_universe,
+            frames=frames,
+        )
+        print(range_report)
+
+        print("\n--- ローソク足パターン戦略 ---")
+        candlestick_report = run_candlestick_screening(
+            paper_ledger=candlestick_ledger,
+            period=period,
+            min_median_turnover_yen=min_median_turnover_yen,
+            verbose=True,
+            universe=scan_universe,
+            frames=frames,
+        )
+        print(candlestick_report)
+        return rsi_report, range_report, candlestick_report
+    finally:
+        if rsi_ledger is not None:
+            rsi_ledger.print_summary()
+            rsi_ledger.close()
+        if range_ledger is not None:
+            range_ledger.print_summary()
+            range_ledger.close()
+        if candlestick_ledger is not None:
+            candlestick_ledger.print_summary()
+            candlestick_ledger.close()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="RSI・レンジ反発・ローソク足の3戦略を共通の日足データでスクリーニングします。"
+    )
+    parser.add_argument("--tickers", nargs="+", help="指定銘柄だけ確認。例: --tickers 8136.T 8303.T")
+    parser.add_argument("--period", default="1y", help="株価取得期間（既定: 1y）")
+    parser.add_argument("--max-tickers", type=int, help="全銘柄一覧の先頭から処理する銘柄数")
+    parser.add_argument(
+        "--min-median-turnover-yen",
+        type=float,
+        default=DEFAULT_MIN_MEDIAN_TURNOVER_YEN,
+        help="レンジ戦略の20日中央値売買代金の下限（円。既定: 2億円）",
+    )
+    parser.add_argument("--paper-trading", action="store_true", help="3戦略の専用SQLite台帳を更新")
+    parser.add_argument("--rsi-paper-db", default=DEFAULT_PAPER_DB, help="RSI戦略のSQLite台帳")
+    parser.add_argument("--range-paper-db", default=DEFAULT_RANGE_PAPER_DB, help="レンジ戦略のSQLite台帳")
+    parser.add_argument(
+        "--candlestick-paper-db", default=DEFAULT_CANDLESTICK_PAPER_DB,
+        help="ローソク足戦略のSQLite台帳",
+    )
+    parser.add_argument(
+        "--paper-cost-bps-per-side", type=float, default=DEFAULT_COST_BPS_PER_SIDE,
+        help="台帳の片道コスト仮定（bps。既定: 5）",
+    )
+    parser.add_argument(
+        "--paper-lot-size", type=int, default=DEFAULT_PAPER_LOT_SIZE,
+        help="1候補あたり株数（既定: 100）",
+    )
+    parser.add_argument(
+        "--paper-initial-capital", type=float, default=DEFAULT_PAPER_INITIAL_CAPITAL,
+        help="各戦略の初期資金（円。既定: 1,000万円）",
+    )
+    parser.add_argument(
+        "--paper-max-positions", type=int, default=DEFAULT_PAPER_MAX_POSITIONS,
+        help="各戦略の最大同時保有銘柄数（既定: 5）",
+    )
+    parser.add_argument(
+        "--line-max-candidates", type=int, default=3,
+        help="LINEに載せる各戦略の候補上限（売買代金上位。既定: 3）",
+    )
+    args = parser.parse_args()
+
+    if args.max_tickers is not None and args.max_tickers <= 0:
+        parser.error("--max-tickers は1以上を指定してください。")
+    if args.paper_lot_size <= 0 or args.paper_initial_capital <= 0 or args.paper_max_positions <= 0:
+        parser.error("株数・初期資金・最大保有数は正数を指定してください。")
+    if args.paper_cost_bps_per_side < 0:
+        parser.error("--paper-cost-bps-per-side は0以上を指定してください。")
+    if args.line_max_candidates <= 0:
+        parser.error("--line-max-candidates は1以上を指定してください。")
+    if args.paper_trading and len(
+        {args.rsi_paper_db, args.range_paper_db, args.candlestick_paper_db}
+    ) < 3:
+        parser.error("3戦略の台帳ファイルにはそれぞれ別のパスを指定してください。")
+
+    print("--- 共有株価データ・3戦略スクリーニング起動 ---")
+    try:
+        rsi_report, range_report, candlestick_report = run_daily(
+            tickers=args.tickers,
+            period=args.period,
+            max_tickers=args.max_tickers,
+            min_median_turnover_yen=args.min_median_turnover_yen,
+            paper_trading=args.paper_trading,
+            rsi_paper_db=args.rsi_paper_db,
+            range_paper_db=args.range_paper_db,
+            candlestick_paper_db=args.candlestick_paper_db,
+            paper_cost_bps_per_side=args.paper_cost_bps_per_side,
+            paper_lot_size=args.paper_lot_size,
+            paper_initial_capital=args.paper_initial_capital,
+            paper_max_positions=args.paper_max_positions,
+        )
+        notification = build_line_notification(
+            rsi_report,
+            range_report,
+            candlestick_report,
+            max_candidates_per_strategy=args.line_max_candidates,
+        )
+        print("\n--- LINE通知（候補は各戦略の売買代金上位のみ）---")
+        print(notification)
+        send_line_message(notification)
+    except Exception as error:
+        send_line_message(f"【daily_runner実行エラー】\n{error}")
+        raise
+
+
+if __name__ == "__main__":
+    main()

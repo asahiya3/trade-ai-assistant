@@ -15,3 +15,7 @@ venv/
 # ペーパートレードのローカル記録（APIや口座情報は含まないが、個人の取引記録を除外）
 paper_trades*.sqlite3
 paper_trades*.sqlite3-*
+range_paper_trades*.sqlite3
+range_paper_trades*.sqlite3-*
+candlestick_paper_trades*.sqlite3
+candlestick_paper_trades*.sqlite3-*
