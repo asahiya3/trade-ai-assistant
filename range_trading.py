@@ -23,6 +23,8 @@ from trading_common import (
 
 
 DEFAULT_RANGE_PAPER_DB = "range_paper_trades.sqlite3"
+DEFAULT_RANGE_LEGACY_COMPARISON_PAPER_DB = "range_paper_trades_legacy_forward.sqlite3"
+DEFAULT_RANGE_CONSERVATIVE_PAPER_DB = "range_paper_trades_conservative.sqlite3"
 DEFAULT_PAPER_LOT_SIZE = 100
 DEFAULT_PAPER_INITIAL_CAPITAL = 10_000_000
 DEFAULT_PAPER_MAX_POSITIONS = 5
@@ -47,6 +49,7 @@ MIN_STOP_BUFFER_PCT = 0.005
 TARGET_BUFFER_PCT = 0.01
 MIN_REWARD_RISK = 1.0
 MAX_HOLDING_DAYS = 20
+SMA25_SLOPE_LOOKBACK_DAYS = 20
 
 
 def count_independent_touches(values: pd.Series, level: float) -> int:
@@ -68,8 +71,11 @@ def find_range_rebound_candidate(
     df: pd.DataFrame,
     signal_position: int,
     min_median_turnover_yen: float = DEFAULT_MIN_MEDIAN_TURNOVER_YEN,
+    filter_profile: str = "conservative",
 ) -> Optional[dict]:
     """過去60営業日のレンジ下限で反発を確認した候補を返す。"""
+    if filter_profile not in {"legacy", "conservative"}:
+        raise ValueError("filter_profile は legacy または conservative を指定してください。")
     if signal_position < RANGE_LOOKBACK_DAYS:
         return None
 
@@ -89,10 +95,17 @@ def find_range_rebound_candidate(
         return None
 
     sma25 = history["SMA25"].dropna()
-    if len(sma25) < 21:
+    if len(sma25) < SMA25_SLOPE_LOOKBACK_DAYS + 1:
         return None
-    sma25_drift_pct = abs(float(sma25.iloc[-1] / sma25.iloc[-21] - 1.0))
-    if sma25_drift_pct > MAX_SMA25_DRIFT_PCT:
+    sma25_drift_pct = float(
+        sma25.iloc[-1] / sma25.iloc[-(SMA25_SLOPE_LOOKBACK_DAYS + 1)] - 1.0
+    )
+    if filter_profile == "legacy":
+        # 旧条件: 上下どちらの傾きも絶対値4%以内なら許可する。
+        if abs(sma25_drift_pct) > MAX_SMA25_DRIFT_PCT:
+            return None
+    elif not 0.0 <= sma25_drift_pct <= MAX_SMA25_DRIFT_PCT:
+        # 新条件: 下向きのSMA25を除外し、横ばい〜緩やかな上向きだけ許可する。
         return None
 
     support_touches = count_independent_touches(history["Low"], support)
@@ -103,12 +116,20 @@ def find_range_rebound_candidate(
     close = float(signal["Close"])
     low = float(signal["Low"])
     open_price = float(signal["Open"])
+    signal_sma25 = float(signal["SMA25"])
     close_location = float(signal["Close_Location"])
     turnover = float(signal["Turnover_Median20"])
     atr = float(signal["ATR14"])
-    if not all(np.isfinite(value) for value in (close, low, open_price, close_location, turnover, atr)):
+    if not all(
+        np.isfinite(value)
+        for value in (close, low, open_price, signal_sma25, close_location, turnover, atr)
+    ):
         return None
     if turnover < min_median_turnover_yen or atr <= 0:
+        return None
+
+    # 新条件では、反発シグナル日の終値が25日線を回復していることも確認する。
+    if filter_profile == "conservative" and close <= signal_sma25:
         return None
 
     # 支持帯を下抜けた日は買わず、帯の近くから陽線で戻したことを確認する。
@@ -130,6 +151,7 @@ def find_range_rebound_candidate(
         "resistance": resistance,
         "range_width_pct": range_width_pct,
         "sma25_drift_pct": sma25_drift_pct,
+        "signal_sma25": signal_sma25,
         "support_touches": support_touches,
         "resistance_touches": resistance_touches,
         "turnover_median20": turnover,
@@ -611,6 +633,7 @@ def run_screening(
     verbose: bool = True,
     universe: Optional[list[tuple[str, str]]] = None,
     frames: Optional[dict[str, pd.DataFrame]] = None,
+    filter_profile: str = "conservative",
 ) -> str:
     """JPX上場銘柄または指定銘柄をレンジ反発条件でスクリーニングする。"""
     if paper_ledger is not None:
@@ -628,6 +651,11 @@ def run_screening(
     if verbose:
         print(f"レンジ反発スクリーニング対象: {len(universe)}銘柄")
         print("過去60営業日の支持・抵抗帯と反発条件を確認します。")
+        print(
+            "レンジ条件: 旧条件（SMA25傾きの絶対値4%以内）"
+            if filter_profile == "legacy"
+            else "レンジ条件: SMA25下向きを除外し、シグナル終値がSMA25を上回る"
+        )
 
     candidates = []
     error_count = 0
@@ -643,7 +671,10 @@ def run_screening(
                 continue
             completed = df.iloc[: latest_position + 1]
             candidate = find_range_rebound_candidate(
-                completed, len(completed) - 1, min_median_turnover_yen
+                completed,
+                len(completed) - 1,
+                min_median_turnover_yen,
+                filter_profile=filter_profile,
             )
             if candidate is None:
                 continue
@@ -698,6 +729,12 @@ def main() -> None:
         help="20日中央値売買代金の下限（円。既定: 2億円）",
     )
     parser.add_argument("--max-tickers", type=int, help="取得順の先頭から処理する銘柄数")
+    parser.add_argument(
+        "--filter-profile",
+        choices=("conservative", "legacy"),
+        default="conservative",
+        help="候補条件（既定: conservative。legacyは従来条件の比較用）",
+    )
     parser.add_argument("--paper-trading", action="store_true", help="実注文なしで専用台帳を更新")
     parser.add_argument("--paper-db", default=DEFAULT_RANGE_PAPER_DB, help="専用SQLite台帳の保存先")
     parser.add_argument(
@@ -739,6 +776,7 @@ def main() -> None:
                 period=args.period,
                 min_median_turnover_yen=args.min_median_turnover_yen,
                 max_tickers=args.max_tickers,
+                filter_profile=args.filter_profile,
             )
         )
     finally:

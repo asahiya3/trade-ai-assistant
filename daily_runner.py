@@ -12,9 +12,12 @@ from candlestick_trading import (
 )
 from range_trading import (
     DEFAULT_COST_BPS_PER_SIDE,
+    DEFAULT_RANGE_CONSERVATIVE_PAPER_DB,
+    DEFAULT_RANGE_LEGACY_COMPARISON_PAPER_DB,
     DEFAULT_RANGE_PAPER_DB,
     RangePaperLedger,
     run_screening as run_range_screening,
+    update_active_paper_trades as update_range_paper_trades,
 )
 from trading import (
     DEFAULT_PAPER_DB,
@@ -128,13 +131,15 @@ def run_daily(
     paper_trading: bool = False,
     rsi_paper_db: str = DEFAULT_PAPER_DB,
     range_paper_db: str = DEFAULT_RANGE_PAPER_DB,
+    range_legacy_comparison_paper_db: str = DEFAULT_RANGE_LEGACY_COMPARISON_PAPER_DB,
+    range_conservative_paper_db: str = DEFAULT_RANGE_CONSERVATIVE_PAPER_DB,
     candlestick_paper_db: str = DEFAULT_CANDLESTICK_PAPER_DB,
     paper_cost_bps_per_side: float = DEFAULT_COST_BPS_PER_SIDE,
     paper_lot_size: int = DEFAULT_PAPER_LOT_SIZE,
     paper_initial_capital: float = DEFAULT_PAPER_INITIAL_CAPITAL,
     paper_max_positions: int = DEFAULT_PAPER_MAX_POSITIONS,
 ) -> tuple[str, str, str]:
-    """銘柄一覧と株価履歴を一度用意し、3戦略へ同じDataFrameを渡す。"""
+    """銘柄一覧と株価履歴を一度用意し、全戦略条件へ同じDataFrameを渡す。"""
     if max_tickers is not None and max_tickers <= 0:
         raise ValueError("max_tickers は1以上を指定してください。")
 
@@ -146,7 +151,9 @@ def run_daily(
         scan_universe = scan_universe[:max_tickers]
 
     rsi_ledger = None
-    range_ledger = None
+    range_existing_ledger = None
+    range_legacy_ledger = None
+    range_conservative_ledger = None
     candlestick_ledger = None
     if paper_trading:
         rsi_ledger = PaperTradeStore(
@@ -156,8 +163,22 @@ def run_daily(
             initial_capital=paper_initial_capital,
             max_positions=paper_max_positions,
         )
-        range_ledger = RangePaperLedger(
+        range_existing_ledger = RangePaperLedger(
             range_paper_db,
+            cost_bps_per_side=paper_cost_bps_per_side,
+            shares_per_trade=paper_lot_size,
+            initial_capital=paper_initial_capital,
+            max_positions=paper_max_positions,
+        )
+        range_legacy_ledger = RangePaperLedger(
+            range_legacy_comparison_paper_db,
+            cost_bps_per_side=paper_cost_bps_per_side,
+            shares_per_trade=paper_lot_size,
+            initial_capital=paper_initial_capital,
+            max_positions=paper_max_positions,
+        )
+        range_conservative_ledger = RangePaperLedger(
+            range_conservative_paper_db,
             cost_bps_per_side=paper_cost_bps_per_side,
             shares_per_trade=paper_lot_size,
             initial_capital=paper_initial_capital,
@@ -178,7 +199,9 @@ def run_daily(
             names = {ticker: name for ticker, name in fetch_universe}
             active_tickers = (
                 set(rsi_ledger.active_tickers())
-                | set(range_ledger.active_tickers())
+                | set(range_existing_ledger.active_tickers())
+                | set(range_legacy_ledger.active_tickers())
+                | set(range_conservative_ledger.active_tickers())
                 | set(candlestick_ledger.active_tickers())
             )
             fetch_universe.extend(
@@ -224,13 +247,32 @@ def run_daily(
         print(rsi_report)
 
         print("\n--- レンジ下限・反発戦略 ---")
+        # 旧台帳の既存注文・建玉は引き続き更新するが、新しい比較シグナルは別台帳に記録する。
+        if range_existing_ledger is not None:
+            update_range_paper_trades(
+                range_existing_ledger, verbose=True, frames=frames
+            )
+
+        legacy_range_report = run_range_screening(
+            paper_ledger=range_legacy_ledger,
+            period=period,
+            min_median_turnover_yen=min_median_turnover_yen,
+            verbose=False,
+            universe=scan_universe,
+            frames=frames,
+            filter_profile="legacy",
+        )
+        print("旧条件（比較用）の候補。LINE通知には含めません:")
+        print(legacy_range_report)
+
         range_report = run_range_screening(
-            paper_ledger=range_ledger,
+            paper_ledger=range_conservative_ledger,
             period=period,
             min_median_turnover_yen=min_median_turnover_yen,
             verbose=True,
             universe=scan_universe,
             frames=frames,
+            filter_profile="conservative",
         )
         print(range_report)
 
@@ -249,9 +291,15 @@ def run_daily(
         if rsi_ledger is not None:
             rsi_ledger.print_summary()
             rsi_ledger.close()
-        if range_ledger is not None:
-            range_ledger.print_summary()
-            range_ledger.close()
+        if range_legacy_ledger is not None:
+            range_legacy_ledger.print_summary()
+            range_legacy_ledger.close()
+        if range_existing_ledger is not None:
+            range_existing_ledger.print_summary()
+            range_existing_ledger.close()
+        if range_conservative_ledger is not None:
+            range_conservative_ledger.print_summary()
+            range_conservative_ledger.close()
         if candlestick_ledger is not None:
             candlestick_ledger.print_summary()
             candlestick_ledger.close()
@@ -259,7 +307,7 @@ def run_daily(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="RSI・レンジ反発・ローソク足の3戦略を共通の日足データでスクリーニングします。"
+        description="RSI・新旧レンジ反発・ローソク足を共通の日足データでスクリーニングします。"
     )
     parser.add_argument("--tickers", nargs="+", help="指定銘柄だけ確認。例: --tickers 8136.T 8303.T")
     parser.add_argument("--period", default="1y", help="株価取得期間（既定: 1y）")
@@ -270,9 +318,22 @@ def main() -> None:
         default=DEFAULT_MIN_MEDIAN_TURNOVER_YEN,
         help="レンジ戦略の20日中央値売買代金の下限（円。既定: 2億円）",
     )
-    parser.add_argument("--paper-trading", action="store_true", help="3戦略の専用SQLite台帳を更新")
+    parser.add_argument("--paper-trading", action="store_true", help="各戦略条件の専用SQLite台帳を更新")
     parser.add_argument("--rsi-paper-db", default=DEFAULT_PAPER_DB, help="RSI戦略のSQLite台帳")
-    parser.add_argument("--range-paper-db", default=DEFAULT_RANGE_PAPER_DB, help="レンジ戦略のSQLite台帳")
+    parser.add_argument(
+        "--range-paper-db", default=DEFAULT_RANGE_PAPER_DB,
+        help="従来からのレンジ台帳。既存の注文・建玉更新専用（既定: range_paper_trades.sqlite3）",
+    )
+    parser.add_argument(
+        "--range-legacy-comparison-paper-db",
+        default=DEFAULT_RANGE_LEGACY_COMPARISON_PAPER_DB,
+        help="明日以降の新旧比較用・旧条件台帳",
+    )
+    parser.add_argument(
+        "--range-conservative-paper-db",
+        default=DEFAULT_RANGE_CONSERVATIVE_PAPER_DB,
+        help="レンジ戦略の保守条件用SQLite台帳",
+    )
     parser.add_argument(
         "--candlestick-paper-db", default=DEFAULT_CANDLESTICK_PAPER_DB,
         help="ローソク足戦略のSQLite台帳",
@@ -308,11 +369,17 @@ def main() -> None:
     if args.line_max_candidates <= 0:
         parser.error("--line-max-candidates は1以上を指定してください。")
     if args.paper_trading and len(
-        {args.rsi_paper_db, args.range_paper_db, args.candlestick_paper_db}
-    ) < 3:
-        parser.error("3戦略の台帳ファイルにはそれぞれ別のパスを指定してください。")
+        {
+            args.rsi_paper_db,
+            args.range_paper_db,
+            args.range_legacy_comparison_paper_db,
+            args.range_conservative_paper_db,
+            args.candlestick_paper_db,
+        }
+    ) < 5:
+        parser.error("各戦略・条件の台帳ファイルにはそれぞれ別のパスを指定してください。")
 
-    print("--- 共有株価データ・3戦略スクリーニング起動 ---")
+    print("--- 共有株価データ・新旧レンジ条件比較スクリーニング起動 ---")
     try:
         rsi_report, range_report, candlestick_report = run_daily(
             tickers=args.tickers,
@@ -322,6 +389,8 @@ def main() -> None:
             paper_trading=args.paper_trading,
             rsi_paper_db=args.rsi_paper_db,
             range_paper_db=args.range_paper_db,
+            range_legacy_comparison_paper_db=args.range_legacy_comparison_paper_db,
+            range_conservative_paper_db=args.range_conservative_paper_db,
             candlestick_paper_db=args.candlestick_paper_db,
             paper_cost_bps_per_side=args.paper_cost_bps_per_side,
             paper_lot_size=args.paper_lot_size,

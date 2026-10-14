@@ -34,15 +34,19 @@ jobs:
           restore-keys: |
             paper-ledger-v2-${{ github.ref_name }}-
 
-      - name: レンジ・ローソク足台帳を復元
+      - name: レンジ比較・ローソク足台帳を復元
         uses: actions/cache/restore@v4
         id: restore-additional-ledgers
         with:
           path: |
             range_paper_trades.sqlite3
+            range_paper_trades_legacy_forward.sqlite3
+            range_paper_trades_conservative.sqlite3
             candlestick_paper_trades.sqlite3
-          key: additional-ledgers-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: additional-ledgers-v3-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            additional-ledgers-v3-${{ github.ref_name }}-
+            additional-ledgers-v2-${{ github.ref_name }}-
             additional-ledgers-v1-${{ github.ref_name }}-
 
       - name: 必要なライブラリのインストール
@@ -50,11 +54,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: 3戦略スクリーニングとペーパートレードの実行
+      - name: RSI・レンジ新旧比較・ローソク足を実行
         env:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
-        run: python daily_runner.py --paper-trading --period 1y --paper-lot-size 100 --paper-initial-capital 10000000 --paper-max-positions 5 --line-max-candidates 3
+        run: python daily_runner.py --paper-trading --period 1y --paper-lot-size 100 --paper-initial-capital 10000000 --paper-max-positions 5 --line-max-candidates 3 --range-paper-db range_paper_trades.sqlite3 --range-legacy-comparison-paper-db range_paper_trades_legacy_forward.sqlite3 --range-conservative-paper-db range_paper_trades_conservative.sqlite3
 
       - name: ペーパートレード台帳をキャッシュに保存
         if: always()
@@ -63,12 +67,14 @@ jobs:
           path: paper_trades.sqlite3
           key: ${{ steps.restore-paper-ledger.outputs.cache-primary-key }}
 
-      - name: レンジ・ローソク足台帳をキャッシュに保存
+      - name: レンジ比較・ローソク足台帳をキャッシュに保存
         if: always()
         uses: actions/cache/save@v4
         with:
           path: |
             range_paper_trades.sqlite3
+            range_paper_trades_legacy_forward.sqlite3
+            range_paper_trades_conservative.sqlite3
             candlestick_paper_trades.sqlite3
           key: ${{ steps.restore-additional-ledgers.outputs.cache-primary-key }}
 
@@ -80,6 +86,8 @@ jobs:
           path: |
             paper_trades.sqlite3
             range_paper_trades.sqlite3
+            range_paper_trades_legacy_forward.sqlite3
+            range_paper_trades_conservative.sqlite3
             candlestick_paper_trades.sqlite3
           if-no-files-found: ignore
           retention-days: 90
