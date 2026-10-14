@@ -49,6 +49,20 @@ jobs:
             additional-ledgers-v2-${{ github.ref_name }}-
             additional-ledgers-v1-${{ github.ref_name }}-
 
+      # 旧キャッシュはrangeとcandlestickの2パスで作成されている。
+      # GitHub Actionsのcache versionはpath一覧にも依存するため、旧path構成で履歴を復元する。
+      # その後、下のv3保存ステップで比較用DBを含む4ファイル構成へ移行する。
+      - name: 旧レンジ・ローソク足台帳の履歴を復元
+        uses: actions/cache/restore@v4
+        id: restore-legacy-additional-ledgers
+        with:
+          path: |
+            range_paper_trades.sqlite3
+            candlestick_paper_trades.sqlite3
+          key: additional-ledgers-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}-legacy-path-recovery
+          restore-keys: |
+            additional-ledgers-v1-${{ github.ref_name }}-
+
       - name: 必要なライブラリのインストール
         run: |
           python -m pip install --upgrade pip
