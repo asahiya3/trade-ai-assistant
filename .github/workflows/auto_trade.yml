@@ -10,14 +10,32 @@ on:
   #  - cron: '17 20 * * 1-5' # 日本時間20:17に実行
   #    timezone: 'Asia/Tokyo'
   workflow_dispatch: # Actionsタブから手動で即時実行するための設定
+    inputs:
+      recovery_run_id:
+        description: '台帳を復元する過去のActions実行ID（通常実行では空欄）'
+        required: false
+        type: string
+      recovery_artifact_name:
+        description: '復元する成果物名（例: paper-trades-28-1、通常実行では空欄）'
+        required: false
+        type: string
 
 jobs:
   run-screening:
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
 
     steps:
       - name: リポジトリをチェックアウト
         uses: actions/checkout@v4
+
+      - name: 復元指定の入力を検証
+        if: ${{ github.event_name == 'workflow_dispatch' && ((inputs.recovery_run_id != '' && inputs.recovery_artifact_name == '') || (inputs.recovery_run_id == '' && inputs.recovery_artifact_name != '')) }}
+        run: |
+          echo "::error::台帳復元時は recovery_run_id と recovery_artifact_name の両方を指定してください。"
+          exit 1
 
       - name: Python 3.12 のセットアップ
         uses: actions/setup-python@v5
@@ -50,9 +68,10 @@ jobs:
             additional-ledgers-v1-${{ github.ref_name }}-
 
       # 旧キャッシュはrangeとcandlestickの2パスで作成されている。
-      # GitHub Actionsのcache versionはpath一覧にも依存するため、旧path構成で履歴を復元する。
-      # その後、下のv3保存ステップで比較用DBを含む4ファイル構成へ移行する。
+      # GitHub Actionsのcache versionはpath一覧にも依存するため、新しい4ファイル構成の
+      # キャッシュが見つからない初回移行時だけ旧path構成から履歴を復元する。
       - name: 旧レンジ・ローソク足台帳の履歴を復元
+        if: ${{ steps.restore-additional-ledgers.outputs.cache-matched-key == '' }}
         uses: actions/cache/restore@v4
         id: restore-legacy-additional-ledgers
         with:
@@ -62,6 +81,43 @@ jobs:
           key: additional-ledgers-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}-legacy-path-recovery
           restore-keys: |
             additional-ledgers-v1-${{ github.ref_name }}-
+
+      # 入力されたときだけ過去のActions成果物を台帳の基準にし、当日分を再処理してv3キャッシュを更新する。
+      - name: 指定したActions成果物から台帳を復元
+        id: download-recovery-ledger
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.recovery_run_id != '' && inputs.recovery_artifact_name != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.recovery_artifact_name }}
+          path: recovery-artifacts
+          run-id: ${{ inputs.recovery_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: 復元台帳を検証して適用
+        id: install-recovery-ledger
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.recovery_run_id != '' && inputs.recovery_artifact_name != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for database in \
+            paper_trades.sqlite3 \
+            range_paper_trades.sqlite3 \
+            range_paper_trades_legacy_forward.sqlite3 \
+            range_paper_trades_conservative.sqlite3 \
+            candlestick_paper_trades.sqlite3; do
+            if [[ ! -s "recovery-artifacts/${database}" ]]; then
+              echo "::error::復元成果物に ${database} がありません。台帳は上書きしません。"
+              exit 1
+            fi
+          done
+          for database in \
+            paper_trades.sqlite3 \
+            range_paper_trades.sqlite3 \
+            range_paper_trades_legacy_forward.sqlite3 \
+            range_paper_trades_conservative.sqlite3 \
+            candlestick_paper_trades.sqlite3; do
+            cp "recovery-artifacts/${database}" "${database}"
+          done
 
       - name: 必要なライブラリのインストール
         run: |
@@ -75,14 +131,14 @@ jobs:
         run: python daily_runner.py --paper-trading --period 1y --paper-lot-size 100 --paper-initial-capital 10000000 --paper-max-positions 5 --line-max-candidates 3 --range-paper-db range_paper_trades.sqlite3 --range-legacy-comparison-paper-db range_paper_trades_legacy_forward.sqlite3 --range-conservative-paper-db range_paper_trades_conservative.sqlite3
 
       - name: ペーパートレード台帳をキャッシュに保存
-        if: always()
+        if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
         uses: actions/cache/save@v4
         with:
           path: paper_trades.sqlite3
           key: ${{ steps.restore-paper-ledger.outputs.cache-primary-key }}
 
       - name: レンジ比較・ローソク足台帳をキャッシュに保存
-        if: always()
+        if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
         uses: actions/cache/save@v4
         with:
           path: |
@@ -93,7 +149,7 @@ jobs:
           key: ${{ steps.restore-additional-ledgers.outputs.cache-primary-key }}
 
       - name: 台帳をActions成果物として保存
-        if: always()
+        if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
         uses: actions/upload-artifact@v4
         with:
           name: paper-trades-${{ github.run_number }}-${{ github.run_attempt }}
