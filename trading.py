@@ -25,6 +25,7 @@ from trading_common import (
     fetch_jpx_stock_universe,
     latest_completed_position,
     round_tse_price,
+    selection_metrics_are_valid,
     trading_date_key,
     tse_tick_size,
 )
@@ -612,11 +613,16 @@ class PaperTradeStore:
         # 移行前から残っている pending 注文も、保存済みのシグナル日足が取れれば
         # 同じ基準で採点し、初回だけ銘柄コード順に偏らないようにする。
         pending_rows = self.connection.execute(
-            "SELECT id, ticker, signal_date FROM paper_trades "
-            "WHERE status='pending' AND selection_score IS NULL"
+            "SELECT id, ticker, signal_date, selection_score, selection_features "
+            "FROM paper_trades WHERE status='pending'"
         ).fetchall()
         historical_rows = {}
+        rescored = False
         for trade in pending_rows:
+            if selection_metrics_are_valid(
+                trade["selection_score"], trade["selection_features"]
+            ):
+                continue
             ticker = trade["ticker"]
             if ticker not in historical_rows:
                 df = frames.get(ticker)
@@ -649,7 +655,8 @@ class PaperTradeStore:
                     trade["id"],
                 ),
             )
-        if pending_rows:
+            rescored = True
+        if rescored:
             self.connection.commit()
 
         active_rows = self.connection.execute(

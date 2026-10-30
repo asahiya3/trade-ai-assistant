@@ -1,6 +1,7 @@
 """複数の売買戦略で共有する日本株データ・価格処理。"""
 
 from datetime import datetime, time as datetime_time
+import json
 import math
 from typing import Optional
 from urllib.parse import urljoin
@@ -170,6 +171,37 @@ def build_selection_metrics(
             "weights": {"close": 0.50, "trend": 0.30, "liquidity": 0.20},
         },
     }
+
+
+def selection_metrics_are_valid(score, features_json: Optional[str]) -> bool:
+    """保存済みの優先度スコアに、再計算が必要な欠落特徴量がないか確認する。"""
+    try:
+        numeric_score = float(score)
+        features = json.loads(features_json) if features_json else None
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return False
+
+    if not np.isfinite(numeric_score) or not isinstance(features, dict):
+        return False
+
+    required_numeric_features = (
+        "normalized_close_score",
+        "normalized_trend_score",
+        "normalized_liquidity_score",
+        "turnover_median20_yen",
+    )
+    for key in required_numeric_features:
+        value = features.get(key)
+        if value is None:
+            return False
+        try:
+            if not np.isfinite(float(value)):
+                return False
+        except (TypeError, ValueError):
+            return False
+
+    # 適格候補は最低売買代金を満たすため、0以下は未計算値として扱う。
+    return float(features["turnover_median20_yen"]) > 0
 
 
 def fetch_jpx_stock_universe(verbose: bool = True) -> list[tuple[str, str]]:

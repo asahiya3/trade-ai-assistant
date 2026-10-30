@@ -20,6 +20,7 @@ from trading_common import (
     fetch_jpx_stock_universe,
     latest_completed_position,
     round_tse_price,
+    selection_metrics_are_valid,
     trading_date_key,
 )
 
@@ -558,11 +559,16 @@ class RangePaperLedger:
     def process_active_data(self, frames: dict[str, pd.DataFrame]) -> int:
         """未処理日足を日付順に進め、pending 注文は優先度スコア順に判定する。"""
         pending_rows = self.connection.execute(
-            "SELECT id, ticker, signal_date FROM range_paper_trades "
-            "WHERE status='pending' AND selection_score IS NULL"
+            "SELECT id, ticker, signal_date, selection_score, selection_features "
+            "FROM range_paper_trades WHERE status='pending'"
         ).fetchall()
         historical_rows = {}
+        rescored = False
         for trade in pending_rows:
+            if selection_metrics_are_valid(
+                trade["selection_score"], trade["selection_features"]
+            ):
+                continue
             ticker = trade["ticker"]
             if ticker not in historical_rows:
                 df = frames.get(ticker)
@@ -595,7 +601,8 @@ class RangePaperLedger:
                     trade["id"],
                 ),
             )
-        if pending_rows:
+            rescored = True
+        if rescored:
             self.connection.commit()
 
         bars_by_ticker = {}
