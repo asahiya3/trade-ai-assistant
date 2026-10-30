@@ -1,6 +1,7 @@
 """レンジ下限からの反発を探す独立スクリーナー兼ペーパートレード台帳。"""
 
 import argparse
+import json
 import sqlite3
 import time
 from datetime import datetime
@@ -13,6 +14,7 @@ from trading_common import (
     DEFAULT_MIN_MEDIAN_TURNOVER_YEN,
     TSE_TIMEZONE,
     add_common_indicators,
+    build_selection_metrics,
     buy_limit_fill_price,
     fetch_adjusted_daily_bars,
     fetch_jpx_stock_universe,
@@ -152,6 +154,8 @@ def find_range_rebound_candidate(
         "range_width_pct": range_width_pct,
         "sma25_drift_pct": sma25_drift_pct,
         "signal_sma25": signal_sma25,
+        "signal_sma75": float(signal["SMA75"]),
+        "close_location": close_location,
         "support_touches": support_touches,
         "resistance_touches": resistance_touches,
         "turnover_median20": turnover,
@@ -261,6 +265,8 @@ class RangePaperLedger:
                 net_return REAL,
                 net_pnl_per_share REAL,
                 net_pnl_yen REAL,
+                selection_score REAL,
+                selection_features TEXT,
                 holding_days INTEGER NOT NULL DEFAULT 0,
                 last_processed_date TEXT NOT NULL,
                 created_at TEXT NOT NULL,
@@ -277,6 +283,8 @@ class RangePaperLedger:
             );
             """
         )
+        self._ensure_column("range_paper_trades", "selection_score", "REAL")
+        self._ensure_column("range_paper_trades", "selection_features", "TEXT")
         self.connection.execute(
             """
             INSERT OR IGNORE INTO range_portfolio_config (
@@ -310,6 +318,14 @@ class RangePaperLedger:
     @staticmethod
     def _now_iso() -> str:
         return datetime.now(TSE_TIMEZONE).isoformat(timespec="seconds")
+
+    def _ensure_column(self, table: str, column: str, definition: str) -> None:
+        columns = {
+            row["name"]
+            for row in self.connection.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in columns:
+            self.connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     def active_tickers(self) -> list[str]:
         rows = self.connection.execute(
@@ -353,14 +369,21 @@ class RangePaperLedger:
         status = "skipped_active" if active else "pending"
         skip_reason = "同一銘柄の注文または建玉が継続中" if active else None
         now_iso = self._now_iso()
+        metrics = candidate.get("selection_metrics") or build_selection_metrics(
+            float(candidate.get("close_location", 0.0)),
+            float(candidate.get("signal_sma25", 0.0)),
+            float(candidate.get("signal_sma75", float("nan"))),
+            float(candidate.get("turnover_median20", 0.0)),
+        )
         self.connection.execute(
             """
             INSERT INTO range_paper_trades (
                 ticker, name, signal_date, signal_close, support_price, resistance_price,
                 range_width_pct, support_touches, resistance_touches, atr, limit_price,
                 stop_price, target_price, cost_bps_per_side, shares, status, skip_reason,
+                selection_score, selection_features,
                 last_processed_date, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 ticker,
@@ -380,6 +403,8 @@ class RangePaperLedger:
                 self.shares_per_trade,
                 status,
                 skip_reason,
+                metrics["score"],
+                json.dumps(metrics["features"], ensure_ascii=False),
                 signal_date,
                 now_iso,
                 now_iso,
@@ -531,7 +556,48 @@ class RangePaperLedger:
         )
 
     def process_active_data(self, frames: dict[str, pd.DataFrame]) -> int:
-        """過去の未処理日足を日付順に進め、保有枠と資金を反映する。"""
+        """未処理日足を日付順に進め、pending 注文は優先度スコア順に判定する。"""
+        pending_rows = self.connection.execute(
+            "SELECT id, ticker, signal_date FROM range_paper_trades "
+            "WHERE status='pending' AND selection_score IS NULL"
+        ).fetchall()
+        historical_rows = {}
+        for trade in pending_rows:
+            ticker = trade["ticker"]
+            if ticker not in historical_rows:
+                df = frames.get(ticker)
+                if df is None or df.empty:
+                    historical_rows[ticker] = {}
+                else:
+                    latest_position = latest_completed_position(df)
+                    completed = df.iloc[: latest_position + 1] if latest_position is not None else df.iloc[:0]
+                    historical_rows[ticker] = {
+                        trading_date_key(bar_date): bar
+                        for bar_date, bar in completed.iterrows()
+                    }
+            signal_bar = historical_rows[ticker].get(trade["signal_date"])
+            if signal_bar is None:
+                continue
+            required_features = ("Close_Location", "SMA25", "SMA75", "Turnover_Median20")
+            if any(column not in signal_bar.index for column in required_features):
+                continue
+            metrics = build_selection_metrics(
+                float(signal_bar["Close_Location"]),
+                float(signal_bar["SMA25"]),
+                float(signal_bar["SMA75"]),
+                float(signal_bar["Turnover_Median20"]),
+            )
+            self.connection.execute(
+                "UPDATE range_paper_trades SET selection_score=?, selection_features=? WHERE id=?",
+                (
+                    metrics["score"],
+                    json.dumps(metrics["features"], ensure_ascii=False),
+                    trade["id"],
+                ),
+            )
+        if pending_rows:
+            self.connection.commit()
+
         bars_by_ticker = {}
         dates = set()
         trades = self.connection.execute(
@@ -559,9 +625,21 @@ class RangePaperLedger:
         for date_key in sorted(dates):
             for status in ("open", "pending"):
                 day_trades = self.connection.execute(
-                    "SELECT * FROM range_paper_trades WHERE status=? ORDER BY ticker, id",
+                    "SELECT * FROM range_paper_trades WHERE status=?",
                     (status,),
                 ).fetchall()
+                if status == "open":
+                    day_trades = sorted(day_trades, key=lambda trade: (trade["ticker"], trade["id"]))
+                else:
+                    day_trades = sorted(
+                        day_trades,
+                        key=lambda trade: (
+                            trade["selection_score"] is None,
+                            -(trade["selection_score"] or 0.0),
+                            trade["ticker"],
+                            trade["id"],
+                        ),
+                    )
                 for trade in day_trades:
                     if date_key <= trade["last_processed_date"]:
                         continue
@@ -684,6 +762,13 @@ def run_screening(
             candidate["plan"] = plan
             candidate["ticker"] = ticker
             candidate["name"] = name
+            candidate["selection_metrics"] = build_selection_metrics(
+                candidate["close_location"],
+                candidate["signal_sma25"],
+                candidate["signal_sma75"],
+                candidate["turnover_median20"],
+                min_turnover_yen=min_median_turnover_yen,
+            )
             candidates.append(candidate)
             if paper_ledger is not None:
                 paper_ledger.record_signal(ticker, name, candidate, plan)

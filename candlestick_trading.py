@@ -20,6 +20,7 @@ from trading_common import (
     DEFAULT_MIN_MEDIAN_TURNOVER_YEN,
     TSE_TIMEZONE,
     add_common_indicators,
+    build_selection_metrics,
     fetch_adjusted_daily_bars,
     fetch_jpx_stock_universe,
     latest_completed_position,
@@ -240,6 +241,8 @@ def find_candlestick_candidate(
         "signal_close": close,
         "atr": atr,
         "sma25": sma25,
+        "sma75": sma75,
+        "close_location": float(signal["Close_Location"]),
         "turnover_median20": turnover,
         "bullish_patterns": patterns["bullish"],
         "bearish_patterns": patterns["bearish"],
@@ -289,6 +292,7 @@ class CandlestickPaperLedger:
             candidate["signal_date"],
             float(candidate["signal_close"]),
             float(candidate["atr"]),
+            selection_metrics=candidate.get("selection_metrics"),
         )
         self.connection.execute(
             """
@@ -402,6 +406,13 @@ def run_screening(
             candidate["plan"] = build_trade_plan(candidate["signal_close"], candidate["atr"])
             if candidate["plan"] is None:
                 continue
+            candidate["selection_metrics"] = build_selection_metrics(
+                candidate["close_location"],
+                candidate["sma25"],
+                candidate["sma75"],
+                candidate["turnover_median20"],
+                min_turnover_yen=min_median_turnover_yen,
+            )
             candidates.append(candidate)
             if paper_ledger is not None:
                 paper_ledger.record_signal(ticker, name, candidate)

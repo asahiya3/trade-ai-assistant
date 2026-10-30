@@ -1,6 +1,7 @@
 """複数の売買戦略で共有する日本株データ・価格処理。"""
 
 from datetime import datetime, time as datetime_time
+import math
 from typing import Optional
 from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
@@ -113,6 +114,62 @@ def add_common_indicators(df: pd.DataFrame) -> pd.DataFrame:
         intraday_range > 0
     )
     return df
+
+
+def build_selection_metrics(
+    close_location: float,
+    sma25: float,
+    sma75: float,
+    turnover_median20: float,
+    min_turnover_yen: float = DEFAULT_MIN_MEDIAN_TURNOVER_YEN,
+) -> dict:
+    """保有枠が足りない日に候補を並べるための説明可能な優先度を作る。
+
+    これは勝率予測ではなく、引けの強さ・中期トレンド・流動性を0〜1に
+    正規化した候補選択用ヒューリスティック。
+    """
+    close_score = (
+        float(np.clip(close_location, 0.0, 1.0))
+        if np.isfinite(close_location)
+        else 0.0
+    )
+    if np.isfinite(sma25) and np.isfinite(sma75) and sma75 > 0:
+        trend_spread_pct = float(sma25 / sma75 - 1.0)
+        trend_score = float(np.clip(trend_spread_pct / 0.10, 0.0, 1.0))
+    else:
+        trend_spread_pct = None
+        trend_score = 0.0
+
+    threshold = max(float(min_turnover_yen), 1.0)
+    if np.isfinite(turnover_median20) and turnover_median20 > 0:
+        turnover_multiple = float(turnover_median20 / threshold)
+        liquidity_score = float(
+            np.clip(math.log1p(turnover_multiple) / math.log1p(5.0), 0.0, 1.0)
+        )
+    else:
+        turnover_multiple = 0.0
+        liquidity_score = 0.0
+
+    score = 0.50 * close_score + 0.30 * trend_score + 0.20 * liquidity_score
+    return {
+        "score": round(float(score), 6),
+        "features": {
+            "close_location": round(close_score, 6),
+            "sma25_over_sma75_pct": (
+                round(trend_spread_pct, 6) if trend_spread_pct is not None else None
+            ),
+            "turnover_median20_yen": (
+                round(float(turnover_median20), 2)
+                if np.isfinite(turnover_median20)
+                else None
+            ),
+            "turnover_multiple_of_threshold": round(turnover_multiple, 6),
+            "normalized_close_score": round(close_score, 6),
+            "normalized_trend_score": round(trend_score, 6),
+            "normalized_liquidity_score": round(liquidity_score, 6),
+            "weights": {"close": 0.50, "trend": 0.30, "liquidity": 0.20},
+        },
+    }
 
 
 def fetch_jpx_stock_universe(verbose: bool = True) -> list[tuple[str, str]]:

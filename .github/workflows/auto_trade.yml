@@ -52,6 +52,15 @@ jobs:
           restore-keys: |
             paper-ledger-v2-${{ github.ref_name }}-
 
+      - name: RSI期限決済比較台帳を復元
+        uses: actions/cache/restore@v4
+        id: restore-rsi-time-exit-ledger
+        with:
+          path: paper_trades_time_exit_5d.sqlite3
+          key: rsi-time-exit-ledger-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            rsi-time-exit-ledger-v1-${{ github.ref_name }}-
+
       - name: レンジ比較・ローソク足台帳を復元
         uses: actions/cache/restore@v4
         id: restore-additional-ledgers
@@ -118,6 +127,11 @@ jobs:
             candlestick_paper_trades.sqlite3; do
             cp "recovery-artifacts/${database}" "${database}"
           done
+          if [[ -s recovery-artifacts/paper_trades_time_exit_5d.sqlite3 ]]; then
+            cp recovery-artifacts/paper_trades_time_exit_5d.sqlite3 paper_trades_time_exit_5d.sqlite3
+          else
+            echo "::notice::復元成果物にRSI期限決済比較台帳がないため、既存キャッシュを継続します。"
+          fi
 
       - name: 必要なライブラリのインストール
         run: |
@@ -128,7 +142,7 @@ jobs:
         env:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
-        run: python daily_runner.py --paper-trading --period 1y --paper-lot-size 100 --paper-initial-capital 10000000 --paper-max-positions 5 --line-max-candidates 3 --range-paper-db range_paper_trades.sqlite3 --range-legacy-comparison-paper-db range_paper_trades_legacy_forward.sqlite3 --range-conservative-paper-db range_paper_trades_conservative.sqlite3
+        run: python daily_runner.py --paper-trading --period 1y --paper-lot-size 100 --paper-initial-capital 10000000 --paper-max-positions 5 --line-max-candidates 3 --rsi-time-exit-paper-db paper_trades_time_exit_5d.sqlite3 --rsi-time-exit-days 5 --range-paper-db range_paper_trades.sqlite3 --range-legacy-comparison-paper-db range_paper_trades_legacy_forward.sqlite3 --range-conservative-paper-db range_paper_trades_conservative.sqlite3
 
       - name: ペーパートレード台帳をキャッシュに保存
         if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
@@ -136,6 +150,13 @@ jobs:
         with:
           path: paper_trades.sqlite3
           key: ${{ steps.restore-paper-ledger.outputs.cache-primary-key }}
+
+      - name: RSI期限決済比較台帳をキャッシュに保存
+        if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
+        uses: actions/cache/save@v4
+        with:
+          path: paper_trades_time_exit_5d.sqlite3
+          key: ${{ steps.restore-rsi-time-exit-ledger.outputs.cache-primary-key }}
 
       - name: レンジ比較・ローソク足台帳をキャッシュに保存
         if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
@@ -159,5 +180,6 @@ jobs:
             range_paper_trades_legacy_forward.sqlite3
             range_paper_trades_conservative.sqlite3
             candlestick_paper_trades.sqlite3
+            paper_trades_time_exit_5d.sqlite3
           if-no-files-found: ignore
           retention-days: 90

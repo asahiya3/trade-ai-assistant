@@ -24,6 +24,9 @@ from trading import (
     DEFAULT_PAPER_INITIAL_CAPITAL,
     DEFAULT_PAPER_LOT_SIZE,
     DEFAULT_PAPER_MAX_POSITIONS,
+    MAX_HOLDING_DAYS,
+    DEFAULT_RSI_TIME_EXIT_DAYS,
+    DEFAULT_RSI_TIME_EXIT_PAPER_DB,
     PaperTradeStore,
     check_macro_environment,
     fetch_and_calculate_indicators,
@@ -130,6 +133,8 @@ def run_daily(
     min_median_turnover_yen: float = DEFAULT_MIN_MEDIAN_TURNOVER_YEN,
     paper_trading: bool = False,
     rsi_paper_db: str = DEFAULT_PAPER_DB,
+    rsi_time_exit_paper_db: str = DEFAULT_RSI_TIME_EXIT_PAPER_DB,
+    rsi_time_exit_days: int = DEFAULT_RSI_TIME_EXIT_DAYS,
     range_paper_db: str = DEFAULT_RANGE_PAPER_DB,
     range_legacy_comparison_paper_db: str = DEFAULT_RANGE_LEGACY_COMPARISON_PAPER_DB,
     range_conservative_paper_db: str = DEFAULT_RANGE_CONSERVATIVE_PAPER_DB,
@@ -142,6 +147,23 @@ def run_daily(
     """銘柄一覧と株価履歴を一度用意し、全戦略条件へ同じDataFrameを渡す。"""
     if max_tickers is not None and max_tickers <= 0:
         raise ValueError("max_tickers は1以上を指定してください。")
+    if paper_trading and (
+        rsi_time_exit_days <= 0 or rsi_time_exit_days == MAX_HOLDING_DAYS
+    ):
+        raise ValueError(
+            f"RSI比較台帳の日数は1以上かつ既存ルールの{MAX_HOLDING_DAYS}日以外を指定してください。"
+        )
+    if paper_trading and len(
+        {
+            rsi_paper_db,
+            rsi_time_exit_paper_db,
+            range_paper_db,
+            range_legacy_comparison_paper_db,
+            range_conservative_paper_db,
+            candlestick_paper_db,
+        }
+    ) != 6:
+        raise ValueError("RSI比較台帳を含む6つの台帳には個別のファイルパスが必要です。")
 
     if tickers:
         scan_universe = [(ticker, ticker) for ticker in dict.fromkeys(tickers)]
@@ -151,6 +173,7 @@ def run_daily(
         scan_universe = scan_universe[:max_tickers]
 
     rsi_ledger = None
+    rsi_time_exit_ledger = None
     range_existing_ledger = None
     range_legacy_ledger = None
     range_conservative_ledger = None
@@ -162,6 +185,14 @@ def run_daily(
             shares_per_trade=paper_lot_size,
             initial_capital=paper_initial_capital,
             max_positions=paper_max_positions,
+        )
+        rsi_time_exit_ledger = PaperTradeStore(
+            rsi_time_exit_paper_db,
+            cost_bps_per_side=paper_cost_bps_per_side,
+            shares_per_trade=paper_lot_size,
+            initial_capital=paper_initial_capital,
+            max_positions=paper_max_positions,
+            max_holding_days=rsi_time_exit_days,
         )
         range_existing_ledger = RangePaperLedger(
             range_paper_db,
@@ -199,6 +230,7 @@ def run_daily(
             names = {ticker: name for ticker, name in fetch_universe}
             active_tickers = (
                 set(rsi_ledger.active_tickers())
+                | set(rsi_time_exit_ledger.active_tickers())
                 | set(range_existing_ledger.active_tickers())
                 | set(range_legacy_ledger.active_tickers())
                 | set(range_conservative_ledger.active_tickers())
@@ -235,6 +267,7 @@ def run_daily(
             rsi_report = run_rsi_screening(
                 verbose=True,
                 paper_store=rsi_ledger,
+                additional_paper_stores=[rsi_time_exit_ledger],
                 universe=scan_universe,
                 frames=frames,
             )
@@ -243,6 +276,9 @@ def run_daily(
             # 既存の模擬注文と建玉だけ更新する。
             if rsi_ledger is not None:
                 update_rsi_paper_trades(rsi_ledger, verbose=True, frames=frames)
+                update_rsi_paper_trades(
+                    rsi_time_exit_ledger, verbose=True, frames=frames
+                )
             rsi_report = "マクロ条件により、本日の新規買い候補は見送りました。"
         print(rsi_report)
 
@@ -291,6 +327,9 @@ def run_daily(
         if rsi_ledger is not None:
             rsi_ledger.print_summary()
             rsi_ledger.close()
+        if rsi_time_exit_ledger is not None:
+            rsi_time_exit_ledger.print_summary()
+            rsi_time_exit_ledger.close()
         if range_legacy_ledger is not None:
             range_legacy_ledger.print_summary()
             range_legacy_ledger.close()
@@ -320,6 +359,17 @@ def main() -> None:
     )
     parser.add_argument("--paper-trading", action="store_true", help="各戦略条件の専用SQLite台帳を更新")
     parser.add_argument("--rsi-paper-db", default=DEFAULT_PAPER_DB, help="RSI戦略のSQLite台帳")
+    parser.add_argument(
+        "--rsi-time-exit-paper-db",
+        default=DEFAULT_RSI_TIME_EXIT_PAPER_DB,
+        help="RSIの期限決済比較用に分離するSQLite台帳",
+    )
+    parser.add_argument(
+        "--rsi-time-exit-days",
+        type=int,
+        default=DEFAULT_RSI_TIME_EXIT_DAYS,
+        help=f"RSI比較台帳の最大保有営業日（既定: {DEFAULT_RSI_TIME_EXIT_DAYS}）",
+    )
     parser.add_argument(
         "--range-paper-db", default=DEFAULT_RANGE_PAPER_DB,
         help="従来からのレンジ台帳。既存の注文・建玉更新専用（既定: range_paper_trades.sqlite3）",
@@ -362,8 +412,17 @@ def main() -> None:
 
     if args.max_tickers is not None and args.max_tickers <= 0:
         parser.error("--max-tickers は1以上を指定してください。")
-    if args.paper_lot_size <= 0 or args.paper_initial_capital <= 0 or args.paper_max_positions <= 0:
-        parser.error("株数・初期資金・最大保有数は正数を指定してください。")
+    if (
+        args.paper_lot_size <= 0
+        or args.paper_initial_capital <= 0
+        or args.paper_max_positions <= 0
+        or args.rsi_time_exit_days <= 0
+    ):
+        parser.error("株数・初期資金・最大保有数・保有日数は正数を指定してください。")
+    if args.paper_trading and args.rsi_time_exit_days == MAX_HOLDING_DAYS:
+        parser.error(
+            f"RSI比較台帳の日数は既存ルールの{MAX_HOLDING_DAYS}日と異なる値を指定してください。"
+        )
     if args.paper_cost_bps_per_side < 0:
         parser.error("--paper-cost-bps-per-side は0以上を指定してください。")
     if args.line_max_candidates <= 0:
@@ -371,12 +430,13 @@ def main() -> None:
     if args.paper_trading and len(
         {
             args.rsi_paper_db,
+            args.rsi_time_exit_paper_db,
             args.range_paper_db,
             args.range_legacy_comparison_paper_db,
             args.range_conservative_paper_db,
             args.candlestick_paper_db,
         }
-    ) < 5:
+    ) < 6:
         parser.error("各戦略・条件の台帳ファイルにはそれぞれ別のパスを指定してください。")
 
     print("--- 共有株価データ・新旧レンジ条件比較スクリーニング起動 ---")
@@ -388,6 +448,8 @@ def main() -> None:
             min_median_turnover_yen=args.min_median_turnover_yen,
             paper_trading=args.paper_trading,
             rsi_paper_db=args.rsi_paper_db,
+            rsi_time_exit_paper_db=args.rsi_time_exit_paper_db,
+            rsi_time_exit_days=args.rsi_time_exit_days,
             range_paper_db=args.range_paper_db,
             range_legacy_comparison_paper_db=args.range_legacy_comparison_paper_db,
             range_conservative_paper_db=args.range_conservative_paper_db,
