@@ -1,4 +1,4 @@
-"""RSI・レンジ反発・ローソク足の各戦略を共通の日足データで実行する入口。"""
+"""共有日足データで既存戦略とギャップ耐性候補を実行する入口。"""
 
 import argparse
 import re
@@ -35,6 +35,11 @@ from trading import (
     update_active_paper_trades as update_rsi_paper_trades,
 )
 from trading_common import DEFAULT_MIN_MEDIAN_TURNOVER_YEN, fetch_jpx_stock_universe
+from gap_stress_paper import (
+    DEFAULT_GAP_STRESS_PAPER_DB,
+    GapStressPaperLedger,
+    screen_gap_stress_candidates,
+)
 
 
 def _unique_tickers(universe: list[tuple[str, str]]) -> list[str]:
@@ -88,6 +93,7 @@ def build_line_notification(
     range_report: str,
     candlestick_report: str,
     max_candidates_per_strategy: int = 3,
+    gap_stress_report: str = "",
 ) -> str:
     """候補総数と各戦略の流動性上位候補をまとめたLINE通知を作る。"""
     strategies = [
@@ -122,13 +128,15 @@ def build_line_notification(
         "\n参考情報です。掲載候補の売買代金は順位付けに使っていますが、"
         "勝率や利益を保証するものではありません。"
     )
+    if gap_stress_report:
+        sections.extend(["", gap_stress_report])
     return "\n".join(sections)
 
 
 def run_daily(
     *,
     tickers: Optional[list[str]] = None,
-    period: str = "1y",
+    period: str = "2y",
     max_tickers: Optional[int] = None,
     min_median_turnover_yen: float = DEFAULT_MIN_MEDIAN_TURNOVER_YEN,
     paper_trading: bool = False,
@@ -139,11 +147,12 @@ def run_daily(
     range_legacy_comparison_paper_db: str = DEFAULT_RANGE_LEGACY_COMPARISON_PAPER_DB,
     range_conservative_paper_db: str = DEFAULT_RANGE_CONSERVATIVE_PAPER_DB,
     candlestick_paper_db: str = DEFAULT_CANDLESTICK_PAPER_DB,
+    gap_stress_paper_db: str = DEFAULT_GAP_STRESS_PAPER_DB,
     paper_cost_bps_per_side: float = DEFAULT_COST_BPS_PER_SIDE,
     paper_lot_size: int = DEFAULT_PAPER_LOT_SIZE,
     paper_initial_capital: float = DEFAULT_PAPER_INITIAL_CAPITAL,
     paper_max_positions: int = DEFAULT_PAPER_MAX_POSITIONS,
-) -> tuple[str, str, str]:
+) -> tuple[str, str, str, str]:
     """銘柄一覧と株価履歴を一度用意し、全戦略条件へ同じDataFrameを渡す。"""
     if max_tickers is not None and max_tickers <= 0:
         raise ValueError("max_tickers は1以上を指定してください。")
@@ -161,9 +170,10 @@ def run_daily(
             range_legacy_comparison_paper_db,
             range_conservative_paper_db,
             candlestick_paper_db,
+            gap_stress_paper_db,
         }
-    ) != 6:
-        raise ValueError("RSI比較台帳を含む6つの台帳には個別のファイルパスが必要です。")
+    ) != 7:
+        raise ValueError("各戦略の7つの台帳には個別のファイルパスが必要です。")
 
     if tickers:
         scan_universe = [(ticker, ticker) for ticker in dict.fromkeys(tickers)]
@@ -178,6 +188,7 @@ def run_daily(
     range_legacy_ledger = None
     range_conservative_ledger = None
     candlestick_ledger = None
+    gap_stress_ledger = None
     if paper_trading:
         rsi_ledger = PaperTradeStore(
             rsi_paper_db,
@@ -222,6 +233,7 @@ def run_daily(
             initial_capital=paper_initial_capital,
             max_positions=paper_max_positions,
         )
+        gap_stress_ledger = GapStressPaperLedger(gap_stress_paper_db)
 
     try:
         # 既存の建玉・未約定注文は、今回の候補抽出対象外でも日足を更新する。
@@ -235,6 +247,7 @@ def run_daily(
                 | set(range_legacy_ledger.active_tickers())
                 | set(range_conservative_ledger.active_tickers())
                 | set(candlestick_ledger.active_tickers())
+                | set(gap_stress_ledger.active_tickers())
             )
             fetch_universe.extend(
                 (ticker, names.get(ticker, ticker))
@@ -257,8 +270,19 @@ def run_daily(
                     print(f"⚠️ [{ticker}] 共通株価データ取得に失敗: {error}")
         print(
             f"共通株価取得完了: 成功 {len(frames)}銘柄 / 失敗 {error_count}銘柄。"
-            "失敗銘柄は3戦略のスクリーニングと台帳更新から除外します。"
+            "失敗銘柄は各戦略のスクリーニングと台帳更新から除外します。"
         )
+
+        # 検証用のベスト候補は、既存3戦略の台帳と分けて日次ペーパートレードする。
+        gap_stress_report = ""
+        if gap_stress_ledger is not None:
+            gap_updates = gap_stress_ledger.process_new_bars(frames)
+            gap_candidates, gap_as_of = screen_gap_stress_candidates(frames, scan_universe)
+            recorded = gap_stress_ledger.record_signals(gap_candidates, gap_as_of) if gap_as_of is not None else 0
+            gap_stress_report = gap_stress_ledger.report(gap_candidates)
+            print("\n--- ギャップ耐性・リスク配分候補（独立ペーパートレード）---")
+            print(f"台帳更新: {gap_updates}件 / 新規注文記録: {recorded}件")
+            print(gap_stress_report)
 
         market_is_favorable, macro_report = check_macro_environment()
         print(f"\n{macro_report}\n")
@@ -322,7 +346,7 @@ def run_daily(
             frames=frames,
         )
         print(candlestick_report)
-        return rsi_report, range_report, candlestick_report
+        return rsi_report, range_report, candlestick_report, gap_stress_report
     finally:
         if rsi_ledger is not None:
             rsi_ledger.print_summary()
@@ -342,6 +366,8 @@ def run_daily(
         if candlestick_ledger is not None:
             candlestick_ledger.print_summary()
             candlestick_ledger.close()
+        if gap_stress_ledger is not None:
+            gap_stress_ledger.close()
 
 
 def main() -> None:
@@ -349,7 +375,7 @@ def main() -> None:
         description="RSI・新旧レンジ反発・ローソク足を共通の日足データでスクリーニングします。"
     )
     parser.add_argument("--tickers", nargs="+", help="指定銘柄だけ確認。例: --tickers 8136.T 8303.T")
-    parser.add_argument("--period", default="1y", help="株価取得期間（既定: 1y）")
+    parser.add_argument("--period", default="2y", help="株価取得期間（既定: 2y。252営業日のギャップ履歴を含む）")
     parser.add_argument("--max-tickers", type=int, help="全銘柄一覧の先頭から処理する銘柄数")
     parser.add_argument(
         "--min-median-turnover-yen",
@@ -387,6 +413,10 @@ def main() -> None:
     parser.add_argument(
         "--candlestick-paper-db", default=DEFAULT_CANDLESTICK_PAPER_DB,
         help="ローソク足戦略のSQLite台帳",
+    )
+    parser.add_argument(
+        "--gap-stress-paper-db", default=DEFAULT_GAP_STRESS_PAPER_DB,
+        help="ギャップ耐性・リスク配分候補の独立SQLite台帳（検証中）",
     )
     parser.add_argument(
         "--paper-cost-bps-per-side", type=float, default=DEFAULT_COST_BPS_PER_SIDE,
@@ -435,13 +465,14 @@ def main() -> None:
             args.range_legacy_comparison_paper_db,
             args.range_conservative_paper_db,
             args.candlestick_paper_db,
+            args.gap_stress_paper_db,
         }
-    ) < 6:
-        parser.error("各戦略・条件の台帳ファイルにはそれぞれ別のパスを指定してください。")
+    ) < 7:
+        parser.error("各戦略・条件の7つの台帳ファイルにはそれぞれ別のパスを指定してください。")
 
     print("--- 共有株価データ・新旧レンジ条件比較スクリーニング起動 ---")
     try:
-        rsi_report, range_report, candlestick_report = run_daily(
+        rsi_report, range_report, candlestick_report, gap_stress_report = run_daily(
             tickers=args.tickers,
             period=args.period,
             max_tickers=args.max_tickers,
@@ -454,6 +485,7 @@ def main() -> None:
             range_legacy_comparison_paper_db=args.range_legacy_comparison_paper_db,
             range_conservative_paper_db=args.range_conservative_paper_db,
             candlestick_paper_db=args.candlestick_paper_db,
+            gap_stress_paper_db=args.gap_stress_paper_db,
             paper_cost_bps_per_side=args.paper_cost_bps_per_side,
             paper_lot_size=args.paper_lot_size,
             paper_initial_capital=args.paper_initial_capital,
@@ -464,6 +496,7 @@ def main() -> None:
             range_report,
             candlestick_report,
             max_candidates_per_strategy=args.line_max_candidates,
+            gap_stress_report=gap_stress_report,
         )
         print("\n--- LINE通知（候補は各戦略の売買代金上位のみ）---")
         print(notification)

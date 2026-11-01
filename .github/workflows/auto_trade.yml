@@ -76,6 +76,15 @@ jobs:
             additional-ledgers-v2-${{ github.ref_name }}-
             additional-ledgers-v1-${{ github.ref_name }}-
 
+      - name: ギャップ耐性候補台帳を復元
+        uses: actions/cache/restore@v4
+        id: restore-gap-stress-ledger
+        with:
+          path: gap_stress_paper_trades.sqlite3
+          key: gap-stress-ledger-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            gap-stress-ledger-v1-${{ github.ref_name }}-
+
       # 旧キャッシュはrangeとcandlestickの2パスで作成されている。
       # GitHub Actionsのcache versionはpath一覧にも依存するため、新しい4ファイル構成の
       # キャッシュが見つからない初回移行時だけ旧path構成から履歴を復元する。
@@ -132,6 +141,11 @@ jobs:
           else
             echo "::notice::復元成果物にRSI期限決済比較台帳がないため、既存キャッシュを継続します。"
           fi
+          if [[ -s recovery-artifacts/gap_stress_paper_trades.sqlite3 ]]; then
+            cp recovery-artifacts/gap_stress_paper_trades.sqlite3 gap_stress_paper_trades.sqlite3
+          else
+            echo "::notice::復元成果物にギャップ耐性候補台帳がないため、既存キャッシュを継続します。"
+          fi
 
       - name: 必要なライブラリのインストール
         run: |
@@ -142,7 +156,7 @@ jobs:
         env:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
-        run: python daily_runner.py --paper-trading --period 1y --paper-lot-size 100 --paper-initial-capital 10000000 --paper-max-positions 5 --line-max-candidates 3 --rsi-time-exit-paper-db paper_trades_time_exit_5d.sqlite3 --rsi-time-exit-days 5 --range-paper-db range_paper_trades.sqlite3 --range-legacy-comparison-paper-db range_paper_trades_legacy_forward.sqlite3 --range-conservative-paper-db range_paper_trades_conservative.sqlite3
+        run: python daily_runner.py --paper-trading --period 2y --paper-lot-size 100 --paper-initial-capital 10000000 --paper-max-positions 5 --line-max-candidates 3 --rsi-time-exit-paper-db paper_trades_time_exit_5d.sqlite3 --rsi-time-exit-days 5 --range-paper-db range_paper_trades.sqlite3 --range-legacy-comparison-paper-db range_paper_trades_legacy_forward.sqlite3 --range-conservative-paper-db range_paper_trades_conservative.sqlite3 --gap-stress-paper-db gap_stress_paper_trades.sqlite3
 
       - name: ペーパートレード台帳をキャッシュに保存
         if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
@@ -169,6 +183,13 @@ jobs:
             candlestick_paper_trades.sqlite3
           key: ${{ steps.restore-additional-ledgers.outputs.cache-primary-key }}
 
+      - name: ギャップ耐性候補台帳をキャッシュに保存
+        if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
+        uses: actions/cache/save@v4
+        with:
+          path: gap_stress_paper_trades.sqlite3
+          key: ${{ steps.restore-gap-stress-ledger.outputs.cache-primary-key }}
+
       - name: 台帳をActions成果物として保存
         if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
         uses: actions/upload-artifact@v4
@@ -181,5 +202,6 @@ jobs:
             range_paper_trades_conservative.sqlite3
             candlestick_paper_trades.sqlite3
             paper_trades_time_exit_5d.sqlite3
+            gap_stress_paper_trades.sqlite3
           if-no-files-found: ignore
           retention-days: 90
