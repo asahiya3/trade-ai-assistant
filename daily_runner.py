@@ -40,6 +40,10 @@ from gap_stress_paper import (
     GapStressPaperLedger,
     screen_gap_stress_candidates,
 )
+from trend_follow_paper import (
+    DEFAULT_HYBRID_PAPER_DB,
+    TrendFollowHybridPaperLedger,
+)
 
 
 def _unique_tickers(universe: list[tuple[str, str]]) -> list[str]:
@@ -94,6 +98,7 @@ def build_line_notification(
     candlestick_report: str,
     max_candidates_per_strategy: int = 3,
     gap_stress_report: str = "",
+    hybrid_report: str = "",
 ) -> str:
     """候補総数と各戦略の流動性上位候補をまとめたLINE通知を作る。"""
     strategies = [
@@ -101,6 +106,8 @@ def build_line_notification(
         ("レンジ下限・反発", range_report, "【本日のレンジ下限・反発候補銘柄】"),
         ("ローソク足", candlestick_report, "【本日のローソク足買い候補】"),
     ]
+    if hybrid_report:
+        strategies.append(("押し目＋順張り（別台帳）", hybrid_report, "【本日の押し目＋順張り候補銘柄】"))
     sections = ["【本日のスクリーニング結果】"]
     for label, report, heading in strategies:
         candidates = _candidate_lines(report, heading)
@@ -148,11 +155,12 @@ def run_daily(
     range_conservative_paper_db: str = DEFAULT_RANGE_CONSERVATIVE_PAPER_DB,
     candlestick_paper_db: str = DEFAULT_CANDLESTICK_PAPER_DB,
     gap_stress_paper_db: str = DEFAULT_GAP_STRESS_PAPER_DB,
+    hybrid_paper_db: str = DEFAULT_HYBRID_PAPER_DB,
     paper_cost_bps_per_side: float = DEFAULT_COST_BPS_PER_SIDE,
     paper_lot_size: int = DEFAULT_PAPER_LOT_SIZE,
     paper_initial_capital: float = DEFAULT_PAPER_INITIAL_CAPITAL,
     paper_max_positions: int = DEFAULT_PAPER_MAX_POSITIONS,
-) -> tuple[str, str, str, str]:
+) -> tuple[str, str, str, str, str]:
     """銘柄一覧と株価履歴を一度用意し、全戦略条件へ同じDataFrameを渡す。"""
     if max_tickers is not None and max_tickers <= 0:
         raise ValueError("max_tickers は1以上を指定してください。")
@@ -171,9 +179,10 @@ def run_daily(
             range_conservative_paper_db,
             candlestick_paper_db,
             gap_stress_paper_db,
+            hybrid_paper_db,
         }
-    ) != 7:
-        raise ValueError("各戦略の7つの台帳には個別のファイルパスが必要です。")
+    ) != 8:
+        raise ValueError("各戦略の8つの台帳には個別のファイルパスが必要です。")
 
     if tickers:
         scan_universe = [(ticker, ticker) for ticker in dict.fromkeys(tickers)]
@@ -189,6 +198,7 @@ def run_daily(
     range_conservative_ledger = None
     candlestick_ledger = None
     gap_stress_ledger = None
+    hybrid_ledger = None
     if paper_trading:
         rsi_ledger = PaperTradeStore(
             rsi_paper_db,
@@ -234,6 +244,7 @@ def run_daily(
             max_positions=paper_max_positions,
         )
         gap_stress_ledger = GapStressPaperLedger(gap_stress_paper_db)
+        hybrid_ledger = TrendFollowHybridPaperLedger(hybrid_paper_db)
 
     try:
         # 既存の建玉・未約定注文は、今回の候補抽出対象外でも日足を更新する。
@@ -248,6 +259,7 @@ def run_daily(
                 | set(range_conservative_ledger.active_tickers())
                 | set(candlestick_ledger.active_tickers())
                 | set(gap_stress_ledger.active_tickers())
+                | set(hybrid_ledger.active_tickers())
             )
             fetch_universe.extend(
                 (ticker, names.get(ticker, ticker))
@@ -273,7 +285,18 @@ def run_daily(
             "失敗銘柄は各戦略のスクリーニングと台帳更新から除外します。"
         )
 
-        # 検証用のベスト候補は、既存3戦略の台帳と分けて日次ペーパートレードする。
+        # 検証用のハイブリッド候補は、既存戦略の台帳と分けた資金・建玉で日次追跡する。
+        hybrid_report = ""
+        if hybrid_ledger is not None:
+            hybrid_report, hybrid_updates, hybrid_recorded = hybrid_ledger.run(frames, scan_universe)
+            print("\n--- 押し目＋順張り（最終検証設定・独立ペーパートレード）---")
+            print(
+                f"台帳更新: {hybrid_updates}件 / 新規候補記録: {hybrid_recorded}件 / "
+                "順張りリスク=0.3% / 単元リスク許容=1.1倍 / ATR比率上限=4%"
+            )
+            print(hybrid_report)
+
+        # 検証用のギャップ候補は、既存戦略の台帳と分けて日次ペーパートレードする。
         gap_stress_report = ""
         if gap_stress_ledger is not None:
             gap_updates = gap_stress_ledger.process_new_bars(frames)
@@ -346,7 +369,7 @@ def run_daily(
             frames=frames,
         )
         print(candlestick_report)
-        return rsi_report, range_report, candlestick_report, gap_stress_report
+        return rsi_report, range_report, candlestick_report, gap_stress_report, hybrid_report
     finally:
         if rsi_ledger is not None:
             rsi_ledger.print_summary()
@@ -368,6 +391,9 @@ def run_daily(
             candlestick_ledger.close()
         if gap_stress_ledger is not None:
             gap_stress_ledger.close()
+        if hybrid_ledger is not None:
+            hybrid_ledger.print_summary()
+            hybrid_ledger.close()
 
 
 def main() -> None:
@@ -419,6 +445,10 @@ def main() -> None:
         help="ギャップ耐性・リスク配分候補の独立SQLite台帳（検証中）",
     )
     parser.add_argument(
+        "--hybrid-paper-db", default=DEFAULT_HYBRID_PAPER_DB,
+        help="押し目＋順張り統合戦略の独立SQLite台帳（検証中）",
+    )
+    parser.add_argument(
         "--paper-cost-bps-per-side", type=float, default=DEFAULT_COST_BPS_PER_SIDE,
         help="台帳の片道コスト仮定（bps。既定: 5）",
     )
@@ -466,13 +496,20 @@ def main() -> None:
             args.range_conservative_paper_db,
             args.candlestick_paper_db,
             args.gap_stress_paper_db,
+            args.hybrid_paper_db,
         }
-    ) < 7:
-        parser.error("各戦略・条件の7つの台帳ファイルにはそれぞれ別のパスを指定してください。")
+    ) < 8:
+        parser.error("各戦略・条件の8つの台帳ファイルにはそれぞれ別のパスを指定してください。")
 
     print("--- 共有株価データ・新旧レンジ条件比較スクリーニング起動 ---")
     try:
-        rsi_report, range_report, candlestick_report, gap_stress_report = run_daily(
+        (
+            rsi_report,
+            range_report,
+            candlestick_report,
+            gap_stress_report,
+            hybrid_report,
+        ) = run_daily(
             tickers=args.tickers,
             period=args.period,
             max_tickers=args.max_tickers,
@@ -486,6 +523,7 @@ def main() -> None:
             range_conservative_paper_db=args.range_conservative_paper_db,
             candlestick_paper_db=args.candlestick_paper_db,
             gap_stress_paper_db=args.gap_stress_paper_db,
+            hybrid_paper_db=args.hybrid_paper_db,
             paper_cost_bps_per_side=args.paper_cost_bps_per_side,
             paper_lot_size=args.paper_lot_size,
             paper_initial_capital=args.paper_initial_capital,
@@ -497,6 +535,7 @@ def main() -> None:
             candlestick_report,
             max_candidates_per_strategy=args.line_max_candidates,
             gap_stress_report=gap_stress_report,
+            hybrid_report=hybrid_report,
         )
         print("\n--- LINE通知（候補は各戦略の売買代金上位のみ）---")
         print(notification)
