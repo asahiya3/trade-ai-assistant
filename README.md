@@ -113,7 +113,7 @@ python3 candlestick_trading.py
 python3 candlestick_trading.py --paper-trading
 ```
 
-専用台帳は `candlestick_paper_trades.sqlite3` です。指定銘柄だけを見る場合は `--tickers 8136.T 8303.T` を追加できます。
+専用台帳は `candlestick_paper_trades.sqlite3` です。ローソク足候補条件の比較版は `candlestick_shadow_paper_trades.sqlite3` に分離して記録します。比較版は新規候補に限り「日経平均が25日線以上・ATR14/終値4%以下・終値の25日線乖離7.5%以下」を追加し、約定・損切り・利確・最大保有日数は現行と同じです。既存建玉の決済条件には市場フィルターを適用しません。指定銘柄だけを見る場合は `--tickers 8136.T 8303.T` を追加できます。
 
 ### 12. 3戦略を共通データで実行
 
@@ -123,7 +123,7 @@ GASからRSI回復・レンジ反発・ローソク足の各戦略を実行す�
 python3 daily_runner.py --paper-trading --period 6mo
 ```
 
-台帳はRSIの現行10日ルール `paper_trades.sqlite3`、RSIの5日期限決済比較用 `paper_trades_time_exit_5d.sqlite3`、既存建玉更新用の `range_paper_trades.sqlite3`、旧条件の比較用 `range_paper_trades_legacy_forward.sqlite3`、保守条件の `range_paper_trades_conservative.sqlite3`、ローソク足の `candlestick_paper_trades.sqlite3` に分けます。RSIの2台帳は同じ候補と共有日足データを使い、期限決済の違いが混ざらないよう資金・保有・損益を独立して記録します。5日案は少数の1か月再現で改善仮説が出た条件で、優位性が確定したものではありません。旧条件と保守条件も同じ日足データから新規シグナルを作り、それぞれ独立した初期資金1,000万円・100株・最大保有5銘柄でペーパートレードします。指定銘柄だけを確認する場合は `--tickers 8136.T 8303.T`、先頭100銘柄だけに絞る場合は `--max-tickers 100` を追加できます。
+台帳はRSIの現行10日ルール `paper_trades.sqlite3`、RSIの5日期限決済比較用 `paper_trades_time_exit_5d.sqlite3`、既存建玉更新用の `range_paper_trades.sqlite3`、旧条件の比較用 `range_paper_trades_legacy_forward.sqlite3`、保守条件の `range_paper_trades_conservative.sqlite3`、現行ローソク足の `candlestick_paper_trades.sqlite3`、ローソク足候補条件比較用の `candlestick_shadow_paper_trades.sqlite3` に分けます。RSIの2台帳は同じ候補と共有日足データを使い、期限決済の違いが混ざらないよう資金・保有・損益を独立して記録します。5日案は少数の1か月再現で改善仮説が出た条件で、優位性が確定したものではありません。旧条件と保守条件も同じ日足データから新規シグナルを作り、それぞれ独立した初期資金1,000万円・100株・最大保有5銘柄でペーパートレードします。指定銘柄だけを確認する場合は `--tickers 8136.T 8303.T`、先頭100銘柄だけに絞る場合は `--max-tickers 100` を追加できます。
 
 この入口はGeminiを呼ばず、3種類の候補を標準出力に表示します。LINE連携を設定している場合は、各戦略の候補総数と、20日中央値売買代金が大きい候補を各3件まで通知します。`--line-max-candidates` で各戦略の通知件数を変更できます。このLINE表示順位は流動性順で、台帳の優先度スコアとは別です。全候補の詳細は実行ログで確認できます。RSI戦略の日経平均マクロ判定では指数データを別途取得し、候補銘柄のROE判定では候補ごとに `yfinance` の企業情報を照会します。そのため、共有されるのは**JPX銘柄一覧と個別銘柄の日足履歴**です。各戦略を単独で動かす場合は、`trading.py`、`range_trading.py`、`candlestick_trading.py` を直接実行できます。
 

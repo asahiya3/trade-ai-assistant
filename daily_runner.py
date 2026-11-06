@@ -7,6 +7,9 @@ from typing import Optional
 
 from candlestick_trading import (
     DEFAULT_CANDLESTICK_PAPER_DB,
+    DEFAULT_CANDLESTICK_SHADOW_PAPER_DB,
+    SHADOW_MAX_ATR_RATIO,
+    SHADOW_MAX_CLOSE_ABOVE_SMA25_PCT,
     CandlestickPaperLedger,
     run_screening as run_candlestick_screening,
 )
@@ -154,6 +157,7 @@ def run_daily(
     range_legacy_comparison_paper_db: str = DEFAULT_RANGE_LEGACY_COMPARISON_PAPER_DB,
     range_conservative_paper_db: str = DEFAULT_RANGE_CONSERVATIVE_PAPER_DB,
     candlestick_paper_db: str = DEFAULT_CANDLESTICK_PAPER_DB,
+    candlestick_shadow_paper_db: str = DEFAULT_CANDLESTICK_SHADOW_PAPER_DB,
     gap_stress_paper_db: str = DEFAULT_GAP_STRESS_PAPER_DB,
     hybrid_paper_db: str = DEFAULT_HYBRID_PAPER_DB,
     paper_cost_bps_per_side: float = DEFAULT_COST_BPS_PER_SIDE,
@@ -178,11 +182,12 @@ def run_daily(
             range_legacy_comparison_paper_db,
             range_conservative_paper_db,
             candlestick_paper_db,
+            candlestick_shadow_paper_db,
             gap_stress_paper_db,
             hybrid_paper_db,
         }
-    ) != 8:
-        raise ValueError("各戦略の8つの台帳には個別のファイルパスが必要です。")
+    ) != 9:
+        raise ValueError("各戦略・比較条件の9つの台帳には個別のファイルパスが必要です。")
 
     if tickers:
         scan_universe = [(ticker, ticker) for ticker in dict.fromkeys(tickers)]
@@ -197,6 +202,7 @@ def run_daily(
     range_legacy_ledger = None
     range_conservative_ledger = None
     candlestick_ledger = None
+    candlestick_shadow_ledger = None
     gap_stress_ledger = None
     hybrid_ledger = None
     if paper_trading:
@@ -243,6 +249,13 @@ def run_daily(
             initial_capital=paper_initial_capital,
             max_positions=paper_max_positions,
         )
+        candlestick_shadow_ledger = CandlestickPaperLedger(
+            candlestick_shadow_paper_db,
+            cost_bps_per_side=paper_cost_bps_per_side,
+            shares_per_trade=paper_lot_size,
+            initial_capital=paper_initial_capital,
+            max_positions=paper_max_positions,
+        )
         gap_stress_ledger = GapStressPaperLedger(gap_stress_paper_db)
         hybrid_ledger = TrendFollowHybridPaperLedger(hybrid_paper_db)
 
@@ -258,6 +271,7 @@ def run_daily(
                 | set(range_legacy_ledger.active_tickers())
                 | set(range_conservative_ledger.active_tickers())
                 | set(candlestick_ledger.active_tickers())
+                | set(candlestick_shadow_ledger.active_tickers())
                 | set(gap_stress_ledger.active_tickers())
                 | set(hybrid_ledger.active_tickers())
             )
@@ -369,6 +383,26 @@ def run_daily(
             frames=frames,
         )
         print(candlestick_report)
+
+        if candlestick_shadow_ledger is not None:
+            shadow_report = run_candlestick_screening(
+                paper_ledger=candlestick_shadow_ledger,
+                period=period,
+                min_median_turnover_yen=min_median_turnover_yen,
+                verbose=False,
+                universe=scan_universe,
+                frames=frames,
+                macro_favorable=market_is_favorable,
+                max_atr_ratio=SHADOW_MAX_ATR_RATIO,
+                max_close_above_sma25_pct=SHADOW_MAX_CLOSE_ABOVE_SMA25_PCT,
+                report_heading="【ローソク足候補条件比較・シャドー】",
+            )
+            print("\n--- ローソク足候補条件比較（独立シャドー台帳）---")
+            print(
+                "条件: 日経平均>=25日線 / ATR14÷終値<=4% / "
+                "終値の25日線乖離<=7.5% / 現行のローソク足・売買ルールを維持"
+            )
+            print(shadow_report)
         return rsi_report, range_report, candlestick_report, gap_stress_report, hybrid_report
     finally:
         if rsi_ledger is not None:
@@ -389,6 +423,9 @@ def run_daily(
         if candlestick_ledger is not None:
             candlestick_ledger.print_summary()
             candlestick_ledger.close()
+        if candlestick_shadow_ledger is not None:
+            candlestick_shadow_ledger.print_summary()
+            candlestick_shadow_ledger.close()
         if gap_stress_ledger is not None:
             gap_stress_ledger.close()
         if hybrid_ledger is not None:
@@ -439,6 +476,11 @@ def main() -> None:
     parser.add_argument(
         "--candlestick-paper-db", default=DEFAULT_CANDLESTICK_PAPER_DB,
         help="ローソク足戦略のSQLite台帳",
+    )
+    parser.add_argument(
+        "--candlestick-shadow-paper-db",
+        default=DEFAULT_CANDLESTICK_SHADOW_PAPER_DB,
+        help="ローソク足候補条件比較用の独立SQLite台帳",
     )
     parser.add_argument(
         "--gap-stress-paper-db", default=DEFAULT_GAP_STRESS_PAPER_DB,
@@ -495,11 +537,12 @@ def main() -> None:
             args.range_legacy_comparison_paper_db,
             args.range_conservative_paper_db,
             args.candlestick_paper_db,
+            args.candlestick_shadow_paper_db,
             args.gap_stress_paper_db,
             args.hybrid_paper_db,
         }
-    ) < 8:
-        parser.error("各戦略・条件の8つの台帳ファイルにはそれぞれ別のパスを指定してください。")
+    ) < 9:
+        parser.error("各戦略・比較条件の9つの台帳ファイルにはそれぞれ別のパスを指定してください。")
 
     print("--- 共有株価データ・新旧レンジ条件比較スクリーニング起動 ---")
     try:
@@ -522,6 +565,7 @@ def main() -> None:
             range_legacy_comparison_paper_db=args.range_legacy_comparison_paper_db,
             range_conservative_paper_db=args.range_conservative_paper_db,
             candlestick_paper_db=args.candlestick_paper_db,
+            candlestick_shadow_paper_db=args.candlestick_shadow_paper_db,
             gap_stress_paper_db=args.gap_stress_paper_db,
             hybrid_paper_db=args.hybrid_paper_db,
             paper_cost_bps_per_side=args.paper_cost_bps_per_side,

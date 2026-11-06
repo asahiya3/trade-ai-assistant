@@ -76,6 +76,15 @@ jobs:
             additional-ledgers-v2-${{ github.ref_name }}-
             additional-ledgers-v1-${{ github.ref_name }}-
 
+      - name: ローソク足比較シャドー台帳を復元
+        uses: actions/cache/restore@v4
+        id: restore-candlestick-shadow-ledger
+        with:
+          path: candlestick_shadow_paper_trades.sqlite3
+          key: candlestick-shadow-ledger-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            candlestick-shadow-ledger-v1-${{ github.ref_name }}-
+
       - name: ギャップ耐性候補台帳を復元
         uses: actions/cache/restore@v4
         id: restore-gap-stress-ledger
@@ -160,6 +169,11 @@ jobs:
           else
             echo "::notice::復元成果物に押し目＋順張り統合台帳がないため、既存キャッシュを継続します。"
           fi
+          if [[ -s recovery-artifacts/candlestick_shadow_paper_trades.sqlite3 ]]; then
+            cp recovery-artifacts/candlestick_shadow_paper_trades.sqlite3 candlestick_shadow_paper_trades.sqlite3
+          else
+            echo "::notice::復元成果物にローソク足比較シャドー台帳がないため、既存キャッシュを継続します。"
+          fi
 
       - name: 必要なライブラリのインストール
         run: |
@@ -197,6 +211,13 @@ jobs:
             candlestick_paper_trades.sqlite3
           key: ${{ steps.restore-additional-ledgers.outputs.cache-primary-key }}
 
+      - name: ローソク足比較シャドー台帳をキャッシュに保存
+        if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
+        uses: actions/cache/save@v4
+        with:
+          path: candlestick_shadow_paper_trades.sqlite3
+          key: ${{ steps.restore-candlestick-shadow-ledger.outputs.cache-primary-key }}
+
       - name: ギャップ耐性候補台帳をキャッシュに保存
         if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
         uses: actions/cache/save@v4
@@ -225,5 +246,6 @@ jobs:
             paper_trades_time_exit_5d.sqlite3
             gap_stress_paper_trades.sqlite3
             trend_follow_hybrid_paper_trades.sqlite3
+            candlestick_shadow_paper_trades.sqlite3
           if-no-files-found: ignore
           retention-days: 90

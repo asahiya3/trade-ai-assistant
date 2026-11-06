@@ -29,9 +29,12 @@ from trading_common import (
 
 
 DEFAULT_CANDLESTICK_PAPER_DB = "candlestick_paper_trades.sqlite3"
+DEFAULT_CANDLESTICK_SHADOW_PAPER_DB = "candlestick_shadow_paper_trades.sqlite3"
 DEFAULT_COST_BPS_PER_SIDE = 5.0
 MIN_CLOSE_LOCATION = 0.60
 MAX_CLOSE_ABOVE_SMA25_PCT = 0.10
+SHADOW_MAX_ATR_RATIO = 0.04
+SHADOW_MAX_CLOSE_ABOVE_SMA25_PCT = 0.075
 
 
 def _candle(bar: pd.Series) -> dict:
@@ -215,6 +218,8 @@ def find_candlestick_candidate(
     df: pd.DataFrame,
     position: int,
     min_median_turnover_yen: float = DEFAULT_MIN_MEDIAN_TURNOVER_YEN,
+    max_atr_ratio: Optional[float] = None,
+    max_close_above_sma25_pct: Optional[float] = None,
 ) -> Optional[dict]:
     """上昇基調・流動性・買いパターンがそろった確定足を候補として返す。"""
     if position < 75:
@@ -230,7 +235,14 @@ def find_candlestick_candidate(
     if atr <= 0 or turnover < min_median_turnover_yen:
         return None
     # 長期の上昇基調を確認し、反転足だけで下降相場に逆張りしないようにする。
-    if not (close > sma75 and sma25 > sma75 and close <= sma25 * (1 + MAX_CLOSE_ABOVE_SMA25_PCT)):
+    max_extension = (
+        MAX_CLOSE_ABOVE_SMA25_PCT
+        if max_close_above_sma25_pct is None
+        else float(max_close_above_sma25_pct)
+    )
+    if not (close > sma75 and sma25 > sma75 and close <= sma25 * (1 + max_extension)):
+        return None
+    if max_atr_ratio is not None and atr / close > float(max_atr_ratio):
         return None
 
     patterns = detect_candlestick_patterns(df, position)
@@ -341,6 +353,10 @@ def run_screening(
     min_median_turnover_yen: float = DEFAULT_MIN_MEDIAN_TURNOVER_YEN,
     max_tickers: Optional[int] = None,
     verbose: bool = True,
+    macro_favorable: Optional[bool] = None,
+    max_atr_ratio: Optional[float] = None,
+    max_close_above_sma25_pct: Optional[float] = None,
+    report_heading: str = "【本日のローソク足買い候補】",
 ) -> str:
     """日足ローソク足の買いパターンを抽出する。弱気パターンは買い見送りに使う。"""
     if universe is not None:
@@ -398,7 +414,15 @@ def run_screening(
                 continue
             if patterns["bearish"]:
                 bearish_warnings.append((name, ticker, patterns["bearish"]))
-            candidate = find_candlestick_candidate(df, position, min_median_turnover_yen)
+            if macro_favorable is False:
+                continue
+            candidate = find_candlestick_candidate(
+                df,
+                position,
+                min_median_turnover_yen,
+                max_atr_ratio=max_atr_ratio,
+                max_close_above_sma25_pct=max_close_above_sma25_pct,
+            )
             if candidate is None:
                 continue
             candidate["ticker"] = ticker
@@ -426,9 +450,12 @@ def run_screening(
     if verbose and error_count:
         print(f"ローソク足判定に失敗した銘柄: {error_count}件")
 
-    report = ["【本日のローソク足買い候補】"]
+    report = [report_heading]
     if not candidates:
-        report.append("買いパターン・上昇基調・流動性条件がそろう銘柄はありませんでした。")
+        if macro_favorable is False:
+            report.append("日経平均が25日線を下回ったため、比較版の新規候補は見送りました。既存注文・建玉は通常どおり更新済みです。")
+        else:
+            report.append("買いパターン・上昇基調・流動性条件がそろう銘柄はありませんでした。")
     else:
         for candidate in candidates:
             report.append(
