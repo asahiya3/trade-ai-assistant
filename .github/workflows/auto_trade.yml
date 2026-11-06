@@ -85,6 +85,17 @@ jobs:
           restore-keys: |
             candlestick-shadow-ledger-v1-${{ github.ref_name }}-
 
+      - name: ローソク足Gemini比較台帳を復元
+        uses: actions/cache/restore@v4
+        id: restore-candlestick-gemini-ledgers
+        with:
+          path: |
+            candlestick_compare_paper_trades.sqlite3
+            candlestick_gemini_paper_trades.sqlite3
+          key: candlestick-gemini-ledgers-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            candlestick-gemini-ledgers-v1-${{ github.ref_name }}-
+
       - name: ギャップ耐性候補台帳を復元
         uses: actions/cache/restore@v4
         id: restore-gap-stress-ledger
@@ -174,6 +185,16 @@ jobs:
           else
             echo "::notice::復元成果物にローソク足比較シャドー台帳がないため、既存キャッシュを継続します。"
           fi
+          if [[ -s recovery-artifacts/candlestick_compare_paper_trades.sqlite3 ]]; then
+            cp recovery-artifacts/candlestick_compare_paper_trades.sqlite3 candlestick_compare_paper_trades.sqlite3
+          else
+            echo "::notice::復元成果物にGeminiなしローソク足比較台帳がないため、既存キャッシュを継続します。"
+          fi
+          if [[ -s recovery-artifacts/candlestick_gemini_paper_trades.sqlite3 ]]; then
+            cp recovery-artifacts/candlestick_gemini_paper_trades.sqlite3 candlestick_gemini_paper_trades.sqlite3
+          else
+            echo "::notice::復元成果物にGeminiローソク足比較台帳がないため、既存キャッシュを継続します。"
+          fi
 
       - name: 必要なライブラリのインストール
         run: |
@@ -184,6 +205,7 @@ jobs:
         env:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python daily_runner.py --paper-trading --period 2y --paper-lot-size 100 --paper-initial-capital 10000000 --paper-max-positions 5 --line-max-candidates 3 --rsi-time-exit-paper-db paper_trades_time_exit_5d.sqlite3 --rsi-time-exit-days 5 --range-paper-db range_paper_trades.sqlite3 --range-legacy-comparison-paper-db range_paper_trades_legacy_forward.sqlite3 --range-conservative-paper-db range_paper_trades_conservative.sqlite3 --gap-stress-paper-db gap_stress_paper_trades.sqlite3 --hybrid-paper-db trend_follow_hybrid_paper_trades.sqlite3
 
       - name: ペーパートレード台帳をキャッシュに保存
@@ -218,6 +240,15 @@ jobs:
           path: candlestick_shadow_paper_trades.sqlite3
           key: ${{ steps.restore-candlestick-shadow-ledger.outputs.cache-primary-key }}
 
+      - name: ローソク足Gemini比較台帳をキャッシュに保存
+        if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            candlestick_compare_paper_trades.sqlite3
+            candlestick_gemini_paper_trades.sqlite3
+          key: ${{ steps.restore-candlestick-gemini-ledgers.outputs.cache-primary-key }}
+
       - name: ギャップ耐性候補台帳をキャッシュに保存
         if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
         uses: actions/cache/save@v4
@@ -244,6 +275,8 @@ jobs:
             range_paper_trades_conservative.sqlite3
             candlestick_paper_trades.sqlite3
             paper_trades_time_exit_5d.sqlite3
+            candlestick_compare_paper_trades.sqlite3
+            candlestick_gemini_paper_trades.sqlite3
             gap_stress_paper_trades.sqlite3
             trend_follow_hybrid_paper_trades.sqlite3
             candlestick_shadow_paper_trades.sqlite3

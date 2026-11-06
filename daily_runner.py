@@ -6,10 +6,13 @@ import time
 from typing import Optional
 
 from candlestick_trading import (
+    DEFAULT_CANDLESTICK_COMPARE_PAPER_DB,
+    DEFAULT_CANDLESTICK_GEMINI_PAPER_DB,
     DEFAULT_CANDLESTICK_PAPER_DB,
     DEFAULT_CANDLESTICK_SHADOW_PAPER_DB,
     SHADOW_MAX_ATR_RATIO,
     SHADOW_MAX_CLOSE_ABOVE_SMA25_PCT,
+    CandlestickGeminiPaperLedger,
     CandlestickPaperLedger,
     run_screening as run_candlestick_screening,
 )
@@ -158,6 +161,8 @@ def run_daily(
     range_conservative_paper_db: str = DEFAULT_RANGE_CONSERVATIVE_PAPER_DB,
     candlestick_paper_db: str = DEFAULT_CANDLESTICK_PAPER_DB,
     candlestick_shadow_paper_db: str = DEFAULT_CANDLESTICK_SHADOW_PAPER_DB,
+    candlestick_compare_paper_db: str = DEFAULT_CANDLESTICK_COMPARE_PAPER_DB,
+    candlestick_gemini_paper_db: str = DEFAULT_CANDLESTICK_GEMINI_PAPER_DB,
     gap_stress_paper_db: str = DEFAULT_GAP_STRESS_PAPER_DB,
     hybrid_paper_db: str = DEFAULT_HYBRID_PAPER_DB,
     paper_cost_bps_per_side: float = DEFAULT_COST_BPS_PER_SIDE,
@@ -183,11 +188,13 @@ def run_daily(
             range_conservative_paper_db,
             candlestick_paper_db,
             candlestick_shadow_paper_db,
+            candlestick_compare_paper_db,
+            candlestick_gemini_paper_db,
             gap_stress_paper_db,
             hybrid_paper_db,
         }
-    ) != 9:
-        raise ValueError("各戦略・比較条件の9つの台帳には個別のファイルパスが必要です。")
+    ) != 11:
+        raise ValueError("各戦略・比較条件の11個の台帳には個別のファイルパスが必要です。")
 
     if tickers:
         scan_universe = [(ticker, ticker) for ticker in dict.fromkeys(tickers)]
@@ -203,6 +210,8 @@ def run_daily(
     range_conservative_ledger = None
     candlestick_ledger = None
     candlestick_shadow_ledger = None
+    candlestick_compare_ledger = None
+    candlestick_gemini_ledger = None
     gap_stress_ledger = None
     hybrid_ledger = None
     if paper_trading:
@@ -256,6 +265,20 @@ def run_daily(
             initial_capital=paper_initial_capital,
             max_positions=paper_max_positions,
         )
+        candlestick_compare_ledger = CandlestickPaperLedger(
+            candlestick_compare_paper_db,
+            cost_bps_per_side=paper_cost_bps_per_side,
+            shares_per_trade=paper_lot_size,
+            initial_capital=paper_initial_capital,
+            max_positions=paper_max_positions,
+        )
+        candlestick_gemini_ledger = CandlestickGeminiPaperLedger(
+            candlestick_gemini_paper_db,
+            cost_bps_per_side=paper_cost_bps_per_side,
+            shares_per_trade=paper_lot_size,
+            initial_capital=paper_initial_capital,
+            max_positions=paper_max_positions,
+        )
         gap_stress_ledger = GapStressPaperLedger(gap_stress_paper_db)
         hybrid_ledger = TrendFollowHybridPaperLedger(hybrid_paper_db)
 
@@ -272,6 +295,8 @@ def run_daily(
                 | set(range_conservative_ledger.active_tickers())
                 | set(candlestick_ledger.active_tickers())
                 | set(candlestick_shadow_ledger.active_tickers())
+                | set(candlestick_compare_ledger.active_tickers())
+                | set(candlestick_gemini_ledger.active_tickers())
                 | set(gap_stress_ledger.active_tickers())
                 | set(hybrid_ledger.active_tickers())
             )
@@ -381,6 +406,8 @@ def run_daily(
             verbose=True,
             universe=scan_universe,
             frames=frames,
+            comparison_ledger=candlestick_compare_ledger,
+            gemini_ledger=candlestick_gemini_ledger,
         )
         print(candlestick_report)
 
@@ -403,6 +430,12 @@ def run_daily(
                 "終値の25日線乖離<=7.5% / 現行のローソク足・売買ルールを維持"
             )
             print(shadow_report)
+        if candlestick_compare_ledger is not None:
+            print("\n--- ローソク足Gemini比較（独立台帳）---")
+            print(
+                "対照台帳=candlestick_compare_paper_trades.sqlite3（Geminiなし） / "
+                "比較台帳=candlestick_gemini_paper_trades.sqlite3（Gemini採用候補のみ）"
+            )
         return rsi_report, range_report, candlestick_report, gap_stress_report, hybrid_report
     finally:
         if rsi_ledger is not None:
@@ -426,6 +459,12 @@ def run_daily(
         if candlestick_shadow_ledger is not None:
             candlestick_shadow_ledger.print_summary()
             candlestick_shadow_ledger.close()
+        if candlestick_compare_ledger is not None:
+            candlestick_compare_ledger.print_summary()
+            candlestick_compare_ledger.close()
+        if candlestick_gemini_ledger is not None:
+            candlestick_gemini_ledger.print_summary()
+            candlestick_gemini_ledger.close()
         if gap_stress_ledger is not None:
             gap_stress_ledger.close()
         if hybrid_ledger is not None:
@@ -483,6 +522,16 @@ def main() -> None:
         help="ローソク足候補条件比較用の独立SQLite台帳",
     )
     parser.add_argument(
+        "--candlestick-compare-paper-db",
+        default=DEFAULT_CANDLESTICK_COMPARE_PAPER_DB,
+        help="Geminiなしローソク足比較用の独立SQLite台帳",
+    )
+    parser.add_argument(
+        "--candlestick-gemini-paper-db",
+        default=DEFAULT_CANDLESTICK_GEMINI_PAPER_DB,
+        help="Gemini採用候補だけを記録する独立SQLite台帳",
+    )
+    parser.add_argument(
         "--gap-stress-paper-db", default=DEFAULT_GAP_STRESS_PAPER_DB,
         help="ギャップ耐性・リスク配分候補の独立SQLite台帳（検証中）",
     )
@@ -538,11 +587,13 @@ def main() -> None:
             args.range_conservative_paper_db,
             args.candlestick_paper_db,
             args.candlestick_shadow_paper_db,
+            args.candlestick_compare_paper_db,
+            args.candlestick_gemini_paper_db,
             args.gap_stress_paper_db,
             args.hybrid_paper_db,
         }
-    ) < 9:
-        parser.error("各戦略・比較条件の9つの台帳ファイルにはそれぞれ別のパスを指定してください。")
+    ) < 11:
+        parser.error("各戦略・比較条件の11個の台帳ファイルにはそれぞれ別のパスを指定してください。")
 
     print("--- 共有株価データ・新旧レンジ条件比較スクリーニング起動 ---")
     try:
@@ -566,6 +617,8 @@ def main() -> None:
             range_conservative_paper_db=args.range_conservative_paper_db,
             candlestick_paper_db=args.candlestick_paper_db,
             candlestick_shadow_paper_db=args.candlestick_shadow_paper_db,
+            candlestick_compare_paper_db=args.candlestick_compare_paper_db,
+            candlestick_gemini_paper_db=args.candlestick_gemini_paper_db,
             gap_stress_paper_db=args.gap_stress_paper_db,
             hybrid_paper_db=args.hybrid_paper_db,
             paper_cost_bps_per_side=args.paper_cost_bps_per_side,
