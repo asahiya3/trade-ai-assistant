@@ -36,8 +36,9 @@ from trading_common import (
 # シグナル当日の終値から0.5%下を、翌営業日の買い指値の目安にする。
 ENTRY_LIMIT_DISCOUNT = 0.005
 STOP_ATR_MULTIPLIER = 1.5
-# 勝率と損益期待値の両方を比較した結果の利確幅。勝率だけでなくPF・平均損益も継続確認する。
-TAKE_PROFIT_R_MULTIPLE = 0.75
+# 日経平均25日線フィルターを含む3年検証で、現行RSI条件の損益・PF・DDの
+# バランスが最も良かった利確幅。勝率だけでなく実運用のペーパー成績も継続確認する。
+TAKE_PROFIT_R_MULTIPLE = 1.0
 MAX_HOLDING_DAYS = 10
 DEFAULT_RSI_TIME_EXIT_DAYS = 5
 DEFAULT_RSI_TIME_EXIT_PAPER_DB = "paper_trades_time_exit_5d.sqlite3"
