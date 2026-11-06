@@ -237,13 +237,57 @@ class TrendFollowHybridPaperLedger:
             nav += int(position["shares"]) * mark
         return max(nav, 0.0)
 
-    def _active_count(self, strategy_type: Optional[str] = None) -> int:
+    def _active_count(
+        self, strategy_type: Optional[str] = None, exclude_pending_id: Optional[int] = None
+    ) -> int:
         query = "SELECT COUNT(*) FROM paper_trades WHERE status IN ('pending','open')"
         params: tuple = ()
         if strategy_type:
             query += " AND strategy_type=?"
             params = (strategy_type,)
+        if exclude_pending_id is not None:
+            query += " AND id<>?"
+            params = (*params, int(exclude_pending_id))
         return int(self.db.execute(query, params).fetchone()[0])
+
+    def _trim_pending_to_capacity(self) -> int:
+        """既存pendingを優先順位順に保有枠へ予約し、超過候補を非アクティブ化する。"""
+        open_rows = self._open_rows()
+        total_reserved = len(open_rows)
+        by_strategy = {
+            "pullback": sum(row["strategy_type"] == "pullback" for row in open_rows),
+            "momentum": sum(row["strategy_type"] == "momentum" for row in open_rows),
+        }
+        strategy_caps = {
+            "pullback": MAX_PULLBACK_POSITIONS,
+            "momentum": MAX_MOMENTUM_POSITIONS,
+        }
+        pending = self.db.execute(
+            "SELECT id,strategy_type FROM paper_trades WHERE status='pending' "
+            "ORDER BY CASE strategy_type WHEN 'pullback' THEN 0 ELSE 1 END, "
+            "selection_score DESC, ticker"
+        ).fetchall()
+        cancelled = 0
+        now = self._now()
+        date_key = trading_date_key(datetime.now(TSE_TIMEZONE))
+        for order in pending:
+            strategy = str(order["strategy_type"])
+            if (
+                total_reserved >= MAX_POSITIONS
+                or by_strategy.get(strategy, 0) >= strategy_caps.get(strategy, 0)
+            ):
+                self.db.execute(
+                    "UPDATE paper_trades SET status='skipped_capacity',skip_reason=?, "
+                    "last_processed_date=?,updated_at=? WHERE id=?",
+                    ("保有枠を超えるpending候補をスコア順に整理", date_key, now, order["id"]),
+                )
+                cancelled += 1
+                continue
+            total_reserved += 1
+            by_strategy[strategy] = by_strategy.get(strategy, 0) + 1
+        if cancelled:
+            self.db.commit()
+        return cancelled
 
     def _open_risk(self) -> float:
         return sum(
@@ -360,7 +404,11 @@ class TrendFollowHybridPaperLedger:
                 updates += 1
                 continue
             strategy_cap = MAX_PULLBACK_POSITIONS if strategy_type == "pullback" else MAX_MOMENTUM_POSITIONS
-            if self._active_count() >= MAX_POSITIONS or self._active_count(strategy_type) >= strategy_cap:
+            # 現在処理しているpending自身は予約済み枠なので、容量計算から除外する。
+            if (
+                self._active_count(exclude_pending_id=int(order["id"])) >= MAX_POSITIONS
+                or self._active_count(strategy_type, exclude_pending_id=int(order["id"])) >= strategy_cap
+            ):
                 self.db.execute(
                     "UPDATE paper_trades SET status='skipped_capacity',skip_reason=?,last_processed_date=?,updated_at=? WHERE id=?",
                     ("ポートフォリオまたは戦略別保有枠に到達", date_key, now, order["id"]),
@@ -501,27 +549,55 @@ class TrendFollowHybridPaperLedger:
     def _record_candidates(self, candidates: list[dict], frames: dict[str, pd.DataFrame]) -> int:
         inserted = 0
         existing = set(self.active_tickers())
+        open_rows = self._open_rows()
+        active_total = len(open_rows) + int(self.db.execute(
+            "SELECT COUNT(*) FROM paper_trades WHERE status='pending'"
+        ).fetchone()[0])
+        active_by_strategy = {
+            strategy: sum(row["strategy_type"] == strategy for row in open_rows)
+            + int(self.db.execute(
+                "SELECT COUNT(*) FROM paper_trades WHERE status='pending' AND strategy_type=?",
+                (strategy,),
+            ).fetchone()[0])
+            for strategy in ("pullback", "momentum")
+        }
+        strategy_caps = {"pullback": MAX_PULLBACK_POSITIONS, "momentum": MAX_MOMENTUM_POSITIONS}
         for item in candidates:
             ticker = item["ticker"]
             if ticker in existing:
                 continue
+            strategy = item["strategy_type"]
+            has_capacity = (
+                active_total < MAX_POSITIONS
+                and active_by_strategy.get(strategy, 0) < strategy_caps.get(strategy, 0)
+            )
             features = {key: value for key, value in item.items() if key not in {"name", "ticker"}}
             now = self._now()
             cursor = self.db.execute(
                 """INSERT OR IGNORE INTO paper_trades (
                    ticker,name,strategy_type,signal_date,signal_close,signal_atr,signal_atr_ratio,
-                   limit_price,selection_score,status,last_processed_date,selection_features,created_at,updated_at
-                   ) VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?,?,?)""",
+                   limit_price,selection_score,status,skip_reason,last_processed_date,
+                   selection_features,created_at,updated_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (ticker, item["name"], item["strategy_type"], item["signal_date"], item["signal_close"],
                  item["signal_atr"], item["signal_atr_ratio"], item["limit_price"], item["selection_score"],
+                 "pending" if has_capacity else "skipped_capacity",
+                 None if has_capacity else "保有枠を超える候補のため新規注文を記録しない",
                  item["signal_date"], json.dumps(features, ensure_ascii=False, allow_nan=True), now, now),
             )
             inserted += int(cursor.rowcount > 0)
             existing.add(ticker)
+            if cursor.rowcount > 0 and has_capacity:
+                active_total += 1
+                active_by_strategy[strategy] = active_by_strategy.get(strategy, 0) + 1
         self.db.commit()
         return inserted
 
-    def run(self, frames: dict[str, pd.DataFrame], universe: list[tuple[str, str]]) -> tuple[str, int, int]:
+    def run(
+        self,
+        frames: dict[str, pd.DataFrame],
+        universe: list[tuple[str, str]],
+    ) -> tuple[str, int, int]:
         names = {ticker: name for ticker, name in universe}
         signal_frames: dict[str, pd.DataFrame] = {}
         scan_tickers = set(names)
@@ -544,10 +620,9 @@ class TrendFollowHybridPaperLedger:
                 "UPDATE portfolio_config SET last_processed_date=? WHERE id=1",
                 (trading_date_key(latest_date),),
             )
-            updates = 0
         else:
+            updates = self._trim_pending_to_capacity()
             pending_dates = [date for date in ordered_dates if trading_date_key(date) > last_date]
-            updates = 0
             for date in pending_dates:
                 bars = {
                     ticker: df.loc[date]
