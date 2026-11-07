@@ -722,6 +722,7 @@ def run_screening(
     frames: Optional[dict[str, pd.DataFrame]] = None,
     filter_profile: str = "conservative",
     gemini_ledger: Optional[RangePaperLedger] = None,
+    gemini_batch_coordinator=None,
 ) -> str:
     """JPX上場銘柄または指定銘柄をレンジ反発条件でスクリーニングする。"""
     active_ledgers = [
@@ -813,12 +814,16 @@ def run_screening(
                 candidate,
                 candidate["plan"],
             ),
+            batch_coordinator=gemini_batch_coordinator,
         )
-        print(
-            f"レンジGemini比較（{filter_profile}）: "
-            f"共通候補={len(candidates)}件 / Gemini採用={approved}件 / "
-            f"Gemini見送り={rejected}件 / 判定エラー={errors}件 / API呼出={api_calls}回"
-        )
+        if gemini_batch_coordinator is not None:
+            print(f"レンジGemini比較（{filter_profile}）: 共通候補={len(candidates)}件 / 一括判定キューに登録")
+        else:
+            print(
+                f"レンジGemini比較（{filter_profile}）: "
+                f"共通候補={len(candidates)}件 / Gemini採用={approved}件 / "
+                f"Gemini見送り={rejected}件 / 判定エラー={errors}件 / API呼出={api_calls}回"
+            )
 
     if not candidates:
         return "本日のレンジ反発条件に一致する銘柄はありませんでした。"

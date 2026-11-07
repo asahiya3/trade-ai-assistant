@@ -29,6 +29,7 @@ from trading_common import (
     latest_completed_position,
     trading_date_key,
 )
+from gemini_paper_filter import GeminiBatchCoordinator
 
 
 DEFAULT_CANDLESTICK_PAPER_DB = "candlestick_paper_trades.sqlite3"
@@ -543,11 +544,39 @@ def _request_gemini_candlestick_decisions(candidates: list[dict]) -> dict[str, d
 
 
 def apply_gemini_candidate_filter(
-    candidates: list[dict], ledger: CandlestickGeminiPaperLedger
+    candidates: list[dict],
+    ledger: CandlestickGeminiPaperLedger,
+    batch_coordinator: Optional[GeminiBatchCoordinator] = None,
 ) -> tuple[int, int, int, int]:
     """確定足候補をGeminiで絞り、承認分だけ独立台帳へ記録する。"""
     if not candidates:
         return 0, 0, 0, 0
+
+    if batch_coordinator is not None:
+        return batch_coordinator.submit(
+            "ローソク足シャドー",
+            candidates,
+            ledger.connection,
+            lambda candidate: ledger.record_signal(
+                candidate["ticker"], candidate["name"], candidate
+            ),
+            cache_lookup=lambda candidate: ledger.judgment_for(
+                candidate["ticker"], candidate["signal_date"]
+            ),
+            cache_save=lambda candidate, decision, reason, error, model: ledger.save_judgment(
+                candidate["ticker"],
+                candidate["signal_date"],
+                decision,
+                reason,
+                error_message=error,
+                model=model,
+                candidate=candidate,
+            ),
+            criteria=(
+                "ローソク足シャドー: 確定した強気パターン、終値位置、上昇基調、"
+                "売買代金とボラティリティを独立に確認する。"
+            ),
+        )
 
     model = os.environ.get("GEMINI_CANDLESTICK_MODEL", DEFAULT_CANDLESTICK_GEMINI_MODEL)
     to_judge = []
@@ -627,6 +656,7 @@ def run_screening(
     report_heading: str = "【本日のローソク足買い候補】",
     comparison_ledger: Optional[CandlestickPaperLedger] = None,
     gemini_ledger: Optional[CandlestickGeminiPaperLedger] = None,
+    gemini_batch_coordinator: Optional[GeminiBatchCoordinator] = None,
 ) -> str:
     """日足ローソク足の買いパターンを抽出する。弱気パターンは買い見送りに使う。"""
     if universe is not None:
@@ -728,12 +758,17 @@ def run_screening(
         print(f"ローソク足判定に失敗した銘柄: {error_count}件")
 
     if gemini_ledger is not None:
-        approved, rejected, errors, api_calls = apply_gemini_candidate_filter(candidates, gemini_ledger)
-        print(
-            "ローソク足Gemini比較: "
-            f"共通候補={len(candidates)}件 / Gemini採用={approved}件 / "
-            f"Gemini見送り={rejected}件 / 判定エラー={errors}件 / API呼出={api_calls}回"
+        approved, rejected, errors, api_calls = apply_gemini_candidate_filter(
+            candidates, gemini_ledger, gemini_batch_coordinator
         )
+        if gemini_batch_coordinator is not None:
+            print(f"ローソク足Gemini比較: 共通候補={len(candidates)}件 / 一括判定キューに登録")
+        else:
+            print(
+                "ローソク足Gemini比較: "
+                f"共通候補={len(candidates)}件 / Gemini採用={approved}件 / "
+                f"Gemini見送り={rejected}件 / 判定エラー={errors}件 / API呼出={api_calls}回"
+            )
 
     report = [report_heading]
     if not candidates:

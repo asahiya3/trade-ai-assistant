@@ -600,6 +600,7 @@ class TrendFollowHybridPaperLedger:
         frames: dict[str, pd.DataFrame],
         universe: list[tuple[str, str]],
         gemini_filter: bool = False,
+        gemini_batch_coordinator=None,
     ) -> tuple[str, int, int]:
         names = {ticker: name for ticker, name in universe}
         signal_frames: dict[str, pd.DataFrame] = {}
@@ -644,23 +645,39 @@ class TrendFollowHybridPaperLedger:
             names,
         )
         if gemini_filter:
+            common_candidate_count = len(latest_candidates)
             approved_candidates = []
+
+            def record_approved(candidate):
+                approved_candidates.append(candidate)
+                if gemini_batch_coordinator is not None:
+                    self._record_candidates([candidate], signal_frames)
+
             approved, rejected, errors, api_calls = filter_candidates_into_ledger(
                 "押し目＋順張りハイブリッド",
                 latest_candidates,
                 self.db,
-                lambda candidate: approved_candidates.append(candidate),
+                record_approved,
+                batch_coordinator=gemini_batch_coordinator,
             )
-            latest_candidates = approved_candidates
-            print(
-                "ハイブリッドGemini比較: "
-                f"共通候補={approved + rejected + errors}件 / Gemini採用={approved}件 / "
-                f"Gemini見送り={rejected}件 / 判定エラー={errors}件 / API呼出={api_calls}回"
-            )
-        recorded = self._record_candidates(latest_candidates, signal_frames)
+            if gemini_batch_coordinator is not None:
+                latest_candidates = []
+                print(f"ハイブリッドGemini比較: 共通候補={common_candidate_count}件 / 一括判定キューに登録")
+            else:
+                latest_candidates = approved_candidates
+                print(
+                    "ハイブリッドGemini比較: "
+                    f"共通候補={approved + rejected + errors}件 / Gemini採用={approved}件 / "
+                    f"Gemini見送り={rejected}件 / 判定エラー={errors}件 / API呼出={api_calls}回"
+                )
+        recorded = 0 if gemini_filter and gemini_batch_coordinator is not None else self._record_candidates(latest_candidates, signal_frames)
         lines = ["【本日の押し目＋順張り候補銘柄】"]
         if not latest_candidates:
-            lines.append("・候補なし")
+            lines.append(
+                "・Gemini一括判定後に採用候補を記録します"
+                if gemini_filter and gemini_batch_coordinator is not None
+                else "・候補なし"
+            )
         for item in latest_candidates:
             tag = "[押し目]" if item["strategy_type"] == "pullback" else "[順張り]"
             lines.append(

@@ -51,7 +51,7 @@ from gap_stress_paper import (
     _recovery_gap_scores,
     screen_gap_stress_candidates,
 )
-from gemini_paper_filter import filter_candidates_into_ledger
+from gemini_paper_filter import GeminiBatchCoordinator, filter_candidates_into_ledger
 from trend_follow_paper import (
     DEFAULT_HYBRID_GEMINI_PAPER_DB,
     DEFAULT_HYBRID_PAPER_DB,
@@ -236,6 +236,7 @@ def run_daily(
     gap_stress_gemini_ledger = None
     hybrid_ledger = None
     hybrid_gemini_ledger = None
+    gemini_batch_coordinator = GeminiBatchCoordinator() if paper_trading else None
     if paper_trading:
         rsi_ledger = PaperTradeStore(
             rsi_paper_db,
@@ -386,13 +387,21 @@ def run_daily(
             print(hybrid_report)
         if hybrid_gemini_ledger is not None:
             gemini_hybrid_report, gemini_hybrid_updates, gemini_hybrid_recorded = (
-                hybrid_gemini_ledger.run(frames, scan_universe, gemini_filter=True)
+                hybrid_gemini_ledger.run(
+                    frames,
+                    scan_universe,
+                    gemini_filter=True,
+                    gemini_batch_coordinator=gemini_batch_coordinator,
+                )
             )
             print("\n--- 押し目＋順張り（Gemini採用候補のみ・独立台帳）---")
-            print(
-                f"台帳更新: {gemini_hybrid_updates}件 / 新規採用記録: "
-                f"{gemini_hybrid_recorded}件"
-            )
+            if gemini_batch_coordinator is not None:
+                print(f"台帳更新: {gemini_hybrid_updates}件 / Gemini候補を一括判定キューへ登録済み")
+            else:
+                print(
+                    f"台帳更新: {gemini_hybrid_updates}件 / 新規採用記録: "
+                    f"{gemini_hybrid_recorded}件"
+                )
             print(gemini_hybrid_report)
 
         # 検証用のギャップ候補は、既存戦略の台帳と分けて日次ペーパートレードする。
@@ -406,37 +415,60 @@ def run_daily(
             print(f"台帳更新: {gap_updates}件 / 新規注文記録: {recorded}件")
             print(gap_stress_report)
             gemini_gap_updates = gap_stress_gemini_ledger.process_new_bars(frames)
-            approved_gap_candidates = []
             gemini_candidates = [
                 {**candidate, "signal_date": gap_as_of}
                 for candidate in gap_candidates
             ] if gap_as_of is not None else []
+            approved_gap_candidates = []
+
+            def record_approved_gap_candidate(candidate):
+                if gemini_batch_coordinator is None:
+                    approved_gap_candidates.append(candidate)
+                else:
+                    scores = _recovery_gap_scores(gap_candidates)
+                    gap_stress_gemini_ledger.record_signals(
+                        [candidate],
+                        gap_as_of,
+                        score_by_ticker={candidate["ticker"]: scores[candidate["ticker"]]},
+                    )
+
             approved, rejected, errors, api_calls = filter_candidates_into_ledger(
                 "gap-stress",
                 gemini_candidates,
                 gap_stress_gemini_ledger.db,
-                lambda candidate: approved_gap_candidates.append(candidate),
+                record_approved_gap_candidate,
+                batch_coordinator=gemini_batch_coordinator,
             )
-            gemini_recorded = (
-                gap_stress_gemini_ledger.record_signals(
-                    approved_gap_candidates,
-                    gap_as_of,
-                    score_by_ticker=_recovery_gap_scores(gap_candidates),
+            if gemini_batch_coordinator is None:
+                gemini_recorded = (
+                    gap_stress_gemini_ledger.record_signals(
+                        approved_gap_candidates,
+                        gap_as_of,
+                        score_by_ticker=_recovery_gap_scores(gap_candidates),
+                    )
+                    if gap_as_of is not None else 0
                 )
-                if gap_as_of is not None else 0
-            )
-            gemini_gap_report = gap_stress_gemini_ledger.report(approved_gap_candidates)
+                gemini_gap_report = gap_stress_gemini_ledger.report(approved_gap_candidates)
+            else:
+                gemini_recorded = 0
+                gemini_gap_report = "Gemini一括判定後に独立台帳へ反映されます。"
             print("\n--- ギャップ耐性・Gemini採用候補（独立ペーパートレード）---")
             print(
                 "比較台帳: Geminiなし=gap_stress_paper_trades.sqlite3 / "
                 "Gemini採用=gap_stress_gemini_paper_trades.sqlite3"
             )
-            print(
-                f"台帳更新: {gemini_gap_updates}件 / 共通候補={len(gap_candidates)}件 / "
-                f"Gemini採用={approved}件 / 見送り={rejected}件 / "
-                f"判定エラー={errors}件 / API呼出={api_calls}回 / "
-                f"新規注文記録={gemini_recorded}件"
-            )
+            if gemini_batch_coordinator is not None:
+                print(
+                    f"台帳更新: {gemini_gap_updates}件 / 共通候補={len(gap_candidates)}件 / "
+                    "一括判定キューへ登録済み"
+                )
+            else:
+                print(
+                    f"台帳更新: {gemini_gap_updates}件 / 共通候補={len(gap_candidates)}件 / "
+                    f"Gemini採用={approved}件 / 見送り={rejected}件 / "
+                    f"判定エラー={errors}件 / API呼出={api_calls}回 / "
+                    f"新規注文記録={gemini_recorded}件"
+                )
             print(gemini_gap_report)
 
         market_is_favorable, macro_report = check_macro_environment()
@@ -448,6 +480,7 @@ def run_daily(
                 paper_store=rsi_ledger,
                 additional_paper_stores=[rsi_time_exit_ledger],
                 gemini_paper_store=rsi_gemini_ledger,
+                gemini_batch_coordinator=gemini_batch_coordinator,
                 universe=scan_universe,
                 frames=frames,
             )
@@ -493,6 +526,7 @@ def run_daily(
             frames=frames,
             filter_profile="conservative",
             gemini_ledger=range_gemini_ledger,
+            gemini_batch_coordinator=gemini_batch_coordinator,
         )
         print(range_report)
 
@@ -527,6 +561,7 @@ def run_daily(
                 max_close_above_sma25_pct=SHADOW_MAX_CLOSE_ABOVE_SMA25_PCT,
                 report_heading="【ローソク足候補条件比較・シャドー】",
                 gemini_ledger=candlestick_shadow_gemini_ledger,
+                gemini_batch_coordinator=gemini_batch_coordinator,
             )
             print("\n--- ローソク足候補条件比較（独立シャドー台帳）---")
             print(
@@ -546,6 +581,8 @@ def run_daily(
             "押し目＋順張り=trend_follow_hybrid_gemini_paper_trades.sqlite3 / "
             "ギャップ耐性=gap_stress_gemini_paper_trades.sqlite3"
         )
+        if gemini_batch_coordinator is not None:
+            gemini_batch_coordinator.flush()
         return rsi_report, range_report, candlestick_report, gap_stress_report, hybrid_report
     finally:
         if rsi_ledger is not None:

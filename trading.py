@@ -1241,6 +1241,7 @@ def run_screening(
     frames: Optional[dict] = None,
     additional_paper_stores: Optional[list[PaperTradeStore]] = None,
     gemini_paper_store: Optional[PaperTradeStore] = None,
+    gemini_batch_coordinator=None,
 ):
     """JPX上場銘柄一覧を使い、全銘柄に対して2段階スクリーニングを実行する"""
     universe = universe if universe is not None else fetch_jpx_stock_universe(verbose=verbose)
@@ -1387,12 +1388,16 @@ def run_screening(
                 candidate["atr"],
                 selection_metrics=candidate.get("selection_metrics"),
             ),
+            batch_coordinator=gemini_batch_coordinator,
         )
-        print(
-            "RSI Gemini比較: "
-            f"共通候補={len(gemini_candidates)}件 / Gemini採用={approved}件 / "
-            f"Gemini見送り={rejected}件 / 判定エラー={errors}件 / API呼出={api_calls}回"
-        )
+        if gemini_batch_coordinator is not None:
+            print(f"RSI Gemini比較: 共通候補={len(gemini_candidates)}件 / 一括判定キューに登録")
+        else:
+            print(
+                "RSI Gemini比較: "
+                f"共通候補={len(gemini_candidates)}件 / Gemini採用={approved}件 / "
+                f"Gemini見送り={rejected}件 / 判定エラー={errors}件 / API呼出={api_calls}回"
+            )
 
     if not buy_candidates:
         return "本日のスクリーニング条件に一致する銘柄はありませんでした。"
