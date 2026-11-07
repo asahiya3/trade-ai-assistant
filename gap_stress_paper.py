@@ -25,6 +25,7 @@ from trading_common import (
     trading_date_key,
 )
 DEFAULT_GAP_STRESS_PAPER_DB = "gap_stress_paper_trades.sqlite3"
+DEFAULT_GAP_STRESS_GEMINI_PAPER_DB = "gap_stress_gemini_paper_trades.sqlite3"
 INITIAL_CAPITAL = 3_000_000.0
 RISK_PER_TRADE = 0.015
 MAX_POSITIONS = 5
@@ -367,10 +368,15 @@ class GapStressPaperLedger:
             self.db.commit()
         return updates
 
-    def record_signals(self, candidates: list[dict], signal_date) -> int:
+    def record_signals(
+        self,
+        candidates: list[dict],
+        signal_date,
+        score_by_ticker: Optional[dict[str, float]] = None,
+    ) -> int:
         if not candidates:
             return 0
-        scores = _recovery_gap_scores(candidates)
+        scores = score_by_ticker or _recovery_gap_scores(candidates)
         date_key = trading_date_key(signal_date)
         inserted = 0
         for candidate in sorted(candidates, key=lambda item: (-scores.get(item["ticker"], 0.0), item["ticker"])):
@@ -390,7 +396,10 @@ class GapStressPaperLedger:
             stop_risk = atr * EXIT_SETTINGS["stop_atr"]
             if not np.isfinite(limit) or limit <= 0 or not np.isfinite(stop_risk) or stop_risk <= 0:
                 continue
-            features = {k: v for k, v in candidate.items() if k not in {"ticker", "legacy_score"}}
+            features = {
+                k: v for k, v in candidate.items()
+                if k not in {"ticker", "legacy_score", "signal_date"}
+            }
             now = self._now()
             self.db.execute(
                 """INSERT INTO paper_trades (

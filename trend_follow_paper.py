@@ -19,9 +19,11 @@ from trading_common import (
     round_tse_price,
     trading_date_key,
 )
+from gemini_paper_filter import filter_candidates_into_ledger
 
 
 DEFAULT_HYBRID_PAPER_DB = "trend_follow_hybrid_paper_trades.sqlite3"
+DEFAULT_HYBRID_GEMINI_PAPER_DB = "trend_follow_hybrid_gemini_paper_trades.sqlite3"
 INITIAL_CAPITAL = 3_000_000.0
 COST_BPS_PER_SIDE = 5.0
 LOT_SIZE = 100
@@ -597,6 +599,7 @@ class TrendFollowHybridPaperLedger:
         self,
         frames: dict[str, pd.DataFrame],
         universe: list[tuple[str, str]],
+        gemini_filter: bool = False,
     ) -> tuple[str, int, int]:
         names = {ticker: name for ticker, name in universe}
         signal_frames: dict[str, pd.DataFrame] = {}
@@ -640,6 +643,20 @@ class TrendFollowHybridPaperLedger:
             {ticker: frame for ticker, frame in signal_frames.items() if ticker in scan_tickers},
             names,
         )
+        if gemini_filter:
+            approved_candidates = []
+            approved, rejected, errors, api_calls = filter_candidates_into_ledger(
+                "押し目＋順張りハイブリッド",
+                latest_candidates,
+                self.db,
+                lambda candidate: approved_candidates.append(candidate),
+            )
+            latest_candidates = approved_candidates
+            print(
+                "ハイブリッドGemini比較: "
+                f"共通候補={approved + rejected + errors}件 / Gemini採用={approved}件 / "
+                f"Gemini見送り={rejected}件 / 判定エラー={errors}件 / API呼出={api_calls}回"
+            )
         recorded = self._record_candidates(latest_candidates, signal_frames)
         lines = ["【本日の押し目＋順張り候補銘柄】"]
         if not latest_candidates:

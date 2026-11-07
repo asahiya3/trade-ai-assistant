@@ -23,11 +23,13 @@ from trading_common import (
     selection_metrics_are_valid,
     trading_date_key,
 )
+from gemini_paper_filter import filter_candidates_into_ledger
 
 
 DEFAULT_RANGE_PAPER_DB = "range_paper_trades.sqlite3"
 DEFAULT_RANGE_LEGACY_COMPARISON_PAPER_DB = "range_paper_trades_legacy_forward.sqlite3"
 DEFAULT_RANGE_CONSERVATIVE_PAPER_DB = "range_paper_trades_conservative.sqlite3"
+DEFAULT_RANGE_GEMINI_PAPER_DB = "range_paper_trades_gemini.sqlite3"
 DEFAULT_PAPER_LOT_SIZE = 100
 DEFAULT_PAPER_INITIAL_CAPITAL = 10_000_000
 DEFAULT_PAPER_MAX_POSITIONS = 5
@@ -719,10 +721,14 @@ def run_screening(
     universe: Optional[list[tuple[str, str]]] = None,
     frames: Optional[dict[str, pd.DataFrame]] = None,
     filter_profile: str = "conservative",
+    gemini_ledger: Optional[RangePaperLedger] = None,
 ) -> str:
     """JPX上場銘柄または指定銘柄をレンジ反発条件でスクリーニングする。"""
-    if paper_ledger is not None:
-        update_active_paper_trades(paper_ledger, verbose=verbose, frames=frames)
+    active_ledgers = [
+        ledger for ledger in (paper_ledger, gemini_ledger) if ledger is not None
+    ]
+    for ledger in active_ledgers:
+        update_active_paper_trades(ledger, verbose=verbose, frames=frames)
 
     if universe is not None:
         universe = list(universe)
@@ -788,6 +794,31 @@ def run_screening(
 
     if verbose and error_count:
         print(f"\nデータ取得などに失敗しスキップした銘柄: {error_count}件")
+
+    if gemini_ledger is not None:
+        gemini_input = [
+            {
+                **candidate,
+                "signal_close": candidate["signal_close"],
+            }
+            for candidate in candidates
+        ]
+        approved, rejected, errors, api_calls = filter_candidates_into_ledger(
+            f"レンジ反発-{filter_profile}",
+            gemini_input,
+            gemini_ledger.connection,
+            lambda candidate: gemini_ledger.record_signal(
+                candidate["ticker"],
+                candidate["name"],
+                candidate,
+                candidate["plan"],
+            ),
+        )
+        print(
+            f"レンジGemini比較（{filter_profile}）: "
+            f"共通候補={len(candidates)}件 / Gemini採用={approved}件 / "
+            f"Gemini見送り={rejected}件 / 判定エラー={errors}件 / API呼出={api_calls}回"
+        )
 
     if not candidates:
         return "本日のレンジ反発条件に一致する銘柄はありませんでした。"

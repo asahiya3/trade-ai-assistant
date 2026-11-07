@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Optional
 from dotenv import load_dotenv
 from google import genai
+from gemini_paper_filter import filter_candidates_into_ledger
 from trading_common import (
     ATR_PERIOD,
     MIN_MEDIAN_TURNOVER_YEN,
@@ -47,6 +48,7 @@ DEFAULT_RSI_TIME_EXIT_PAPER_DB = "paper_trades_time_exit_5d.sqlite3"
 RSI_RECOVERY_LEVEL = 40
 RSI_ENTRY_MAX = 55
 DEFAULT_PAPER_DB = "paper_trades.sqlite3"
+DEFAULT_RSI_GEMINI_PAPER_DB = "rsi_gemini_paper_trades.sqlite3"
 DEFAULT_PAPER_LOT_SIZE = 100
 DEFAULT_PAPER_INITIAL_CAPITAL = 10_000_000
 DEFAULT_PAPER_MAX_POSITIONS = 5
@@ -1238,6 +1240,7 @@ def run_screening(
     universe: Optional[list[tuple[str, str]]] = None,
     frames: Optional[dict] = None,
     additional_paper_stores: Optional[list[PaperTradeStore]] = None,
+    gemini_paper_store: Optional[PaperTradeStore] = None,
 ):
     """JPX上場銘柄一覧を使い、全銘柄に対して2段階スクリーニングを実行する"""
     universe = universe if universe is not None else fetch_jpx_stock_universe(verbose=verbose)
@@ -1248,6 +1251,7 @@ def run_screening(
         print(f"スクリーニング対象銘柄数: {len(tickers)}件")
     
     buy_candidates = []
+    gemini_candidates = []
     index = 0
     error_count = 0 # 隠れていたエラーを数えるための変数
 
@@ -1257,7 +1261,10 @@ def run_screening(
     for store in [paper_store, *(additional_paper_stores or [])]:
         if store is not None and store not in paper_stores:
             paper_stores.append(store)
-    for store in paper_stores:
+    update_stores = list(paper_stores)
+    if gemini_paper_store is not None and gemini_paper_store not in update_stores:
+        update_stores.append(gemini_paper_store)
+    for store in update_stores:
         update_active_paper_trades(store, verbose=verbose, frames=frames)
     for t, name in zip(tickers, names):
         if frames is None:
@@ -1314,6 +1321,27 @@ def run_screening(
                         selection_metrics=selection_metrics,
                     )
 
+                # 独立Gemini台帳には、通常候補と同じ判定を通過した候補だけを渡す。
+                kairi = ((latest["Close"] - latest["SMA25"]) / latest["SMA25"]) * 100
+                gemini_candidates.append(
+                    {
+                        "ticker": t,
+                        "name": name,
+                        "signal_date": completed_df.index[-1],
+                        "signal_close": float(latest["Close"]),
+                        "atr": float(latest["ATR14"]),
+                        "plan": trade_plan,
+                        "rsi": float(latest["RSI14"]),
+                        "rsi_previous": float(completed_df.iloc[-2]["RSI14"])
+                        if len(completed_df) >= 2
+                        else None,
+                        "close_vs_sma25_pct": float(kairi),
+                        "turnover_median20_yen": float(latest["Turnover_Median20"]),
+                        "roe": float(roe) if roe is not None else None,
+                        "selection_metrics": selection_metrics,
+                    }
+                )
+
                 # 25日線からの乖離率を計算
                 kairi = ((latest["Close"] - latest["SMA25"]) / latest["SMA25"]) * 100
                 
@@ -1345,6 +1373,26 @@ def run_screening(
 
     if verbose and error_count > 0:
         print(f"\n※通信ブロック等により、合計 {error_count} 件の銘柄がデータ取得に失敗しスキップされました。")
+
+    if gemini_paper_store is not None:
+        approved, rejected, errors, api_calls = filter_candidates_into_ledger(
+            "RSI回復・押し目",
+            gemini_candidates,
+            gemini_paper_store.connection,
+            lambda candidate: gemini_paper_store.record_signal(
+                candidate["ticker"],
+                candidate["name"],
+                candidate["signal_date"],
+                candidate["signal_close"],
+                candidate["atr"],
+                selection_metrics=candidate.get("selection_metrics"),
+            ),
+        )
+        print(
+            "RSI Gemini比較: "
+            f"共通候補={len(gemini_candidates)}件 / Gemini採用={approved}件 / "
+            f"Gemini見送り={rejected}件 / 判定エラー={errors}件 / API呼出={api_calls}回"
+        )
 
     if not buy_candidates:
         return "本日のスクリーニング条件に一致する銘柄はありませんでした。"

@@ -33,6 +33,7 @@ from trading_common import (
 
 DEFAULT_CANDLESTICK_PAPER_DB = "candlestick_paper_trades.sqlite3"
 DEFAULT_CANDLESTICK_SHADOW_PAPER_DB = "candlestick_shadow_paper_trades.sqlite3"
+DEFAULT_CANDLESTICK_SHADOW_GEMINI_PAPER_DB = "candlestick_shadow_gemini_paper_trades.sqlite3"
 DEFAULT_CANDLESTICK_COMPARE_PAPER_DB = "candlestick_compare_paper_trades.sqlite3"
 DEFAULT_CANDLESTICK_GEMINI_PAPER_DB = "candlestick_gemini_paper_trades.sqlite3"
 DEFAULT_CANDLESTICK_GEMINI_MODEL = "gemini-3.5-flash"
