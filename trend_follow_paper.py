@@ -618,14 +618,16 @@ class TrendFollowHybridPaperLedger:
         latest_date = ordered_dates[-1]
         state = self._state()
         last_date = str(state["last_processed_date"] or "")
+        updates = 0
         if not last_date:
             # 新規台帳を過去へ遡って売買させず、本日のシグナルから開始する。
             self.db.execute(
                 "UPDATE portfolio_config SET last_processed_date=? WHERE id=1",
                 (trading_date_key(latest_date),),
             )
+            self.db.commit()
         else:
-            updates = self._trim_pending_to_capacity()
+            updates += self._trim_pending_to_capacity()
             pending_dates = [date for date in ordered_dates if trading_date_key(date) > last_date]
             for date in pending_dates:
                 bars = {
