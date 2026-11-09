@@ -6,6 +6,7 @@ import json
 import math
 import os
 import sqlite3
+import time
 from datetime import date, datetime
 from typing import Callable
 
@@ -16,6 +17,8 @@ from google.genai import types
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
 GEMINI_BATCH_SIZE = 30
 GEMINI_PROMPT_VERSION = "strategy-paper-filter-batched-v2"
+GEMINI_MAX_ATTEMPTS = 3
+GEMINI_RETRY_BASE_SECONDS = 2.0
 
 
 class GeminiBatchCoordinator:
@@ -122,11 +125,26 @@ class GeminiBatchCoordinator:
         api_calls = 0
         for offset in range(0, len(pending), self.batch_size):
             batch = pending[offset : offset + self.batch_size]
-            api_calls += 1
-            for item in batch:
-                item["stat"]["api_calls"] += 1
             try:
-                decisions = _request_combined_decisions(batch, self.model)
+                for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
+                    api_calls += 1
+                    for item in batch:
+                        item["stat"]["api_calls"] += 1
+                    try:
+                        decisions = _request_combined_decisions(batch, self.model)
+                        break
+                    except Exception as error:
+                        if (
+                            attempt >= GEMINI_MAX_ATTEMPTS
+                            or not _is_retryable_gemini_503(error)
+                        ):
+                            raise
+                        delay = GEMINI_RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+                        print(
+                            "Gemini一括候補判定: HTTP 503のため再試行します "
+                            f"({attempt + 1}/{GEMINI_MAX_ATTEMPTS}回目、{delay:g}秒待機)"
+                        )
+                        time.sleep(delay)
             except Exception as error:
                 message = str(error)
                 api_key = os.environ.get("GEMINI_API_KEY")
@@ -170,6 +188,28 @@ class GeminiBatchCoordinator:
                 )
         self._stats.clear()
         return api_calls
+
+
+def _is_retryable_gemini_503(error: Exception) -> bool:
+    """Geminiの一時的な503だけを再試行対象にする。"""
+    for attribute in ("code", "status_code"):
+        value = getattr(error, attribute, None)
+        try:
+            if int(value) == 503:
+                return True
+        except (TypeError, ValueError):
+            pass
+
+    response = getattr(error, "response", None)
+    response_status = getattr(response, "status_code", None)
+    try:
+        if int(response_status) == 503:
+            return True
+    except (TypeError, ValueError):
+        pass
+
+    message = str(error).upper()
+    return "503" in message and "UNAVAILABLE" in message
 
 
 def _save_generic_judgment(
