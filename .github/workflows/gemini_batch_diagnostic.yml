@@ -46,9 +46,10 @@ jobs:
               raise SystemExit(f"診断候補数が13件ではありません: {candidate_count}")
 
           # データベースはメモリ内だけ。本番・比較台帳やLINE通知には接続しません。
+          batch_size = 5
           diagnostic_db = sqlite3.connect(":memory:")
           try:
-              coordinator = GeminiBatchCoordinator()
+              coordinator = GeminiBatchCoordinator(batch_size=batch_size)
               for batch in fixture["batches"]:
                   coordinator.submit(
                       batch["strategy_key"],
@@ -57,6 +58,11 @@ jobs:
                       lambda candidate: None,
                   )
 
+              expected_batches = (candidate_count + batch_size - 1) // batch_size
+              print(
+                  f"一括診断設定: 候補={candidate_count}件 / "
+                  f"バッチサイズ={batch_size}件 / 予定バッチ数={expected_batches}回"
+              )
               api_calls = coordinator.flush()
               results = diagnostic_db.execute(
                   "SELECT decision, COUNT(*) FROM gemini_candidate_judgments "
