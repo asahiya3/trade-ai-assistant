@@ -1,0 +1,51 @@
+name: Gemini API Smoke Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gemini-smoke-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Python 3.12 のセットアップ
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Gemini SDK のインストール
+        run: python -m pip install --upgrade google-genai
+
+      - name: Gemini API に単一リクエストを送信
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_SMOKE_MODEL: gemini-3.5-flash
+        run: |
+          python - <<'PY'
+          import os
+          import sys
+          from google import genai
+
+          api_key = os.environ.get("GEMINI_API_KEY")
+          if not api_key:
+              raise SystemExit("GEMINI_API_KEY が Actions Secret から渡されていません")
+
+          model = os.environ["GEMINI_SMOKE_MODEL"]
+          client = genai.Client(api_key=api_key)
+          try:
+              response = client.models.generate_content(
+                  model=model,
+                  contents="API接続確認です。OK とだけ返してください。",
+              )
+              if not response.text:
+                  raise RuntimeError("Geminiからテキスト応答がありませんでした")
+              print(f"Gemini API smoke test succeeded: model={model}")
+              print(f"応答: {response.text.strip()[:100]}")
+          except Exception as error:
+              message = str(error).replace(api_key, "[REDACTED]")
+              print(f"Gemini API smoke test failed: {message[:1000]}", file=sys.stderr)
+              raise
+          PY
