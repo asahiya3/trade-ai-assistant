@@ -2,7 +2,6 @@
 
 import argparse
 import re
-import time
 from typing import Optional
 
 from candlestick_trading import (
@@ -43,7 +42,14 @@ from trading import (
     send_line_message,
     update_active_paper_trades as update_rsi_paper_trades,
 )
-from trading_common import DEFAULT_MIN_MEDIAN_TURNOVER_YEN, fetch_jpx_stock_universe
+from trading_common import (
+    DEFAULT_MIN_MEDIAN_TURNOVER_YEN,
+    fetch_adjusted_daily_bars,
+    fetch_jpx_stock_universe,
+    get_price_cache_stats,
+    latest_completed_position,
+    reset_price_cache_stats,
+)
 from gap_stress_paper import (
     DEFAULT_GAP_STRESS_GEMINI_PAPER_DB,
     DEFAULT_GAP_STRESS_PAPER_DB,
@@ -358,14 +364,27 @@ def run_daily(
 
         unique_tickers = _unique_tickers(fetch_universe)
         print(f"共通株価取得: {len(unique_tickers)}銘柄、期間={period}")
+        reset_price_cache_stats()
+        market_df = None
+        market_as_of = None
+        try:
+            # 最新の市場日付を1回だけ取得し、同日まで揃った銘柄は個別APIを呼ばず
+            # SQLiteキャッシュから読み込む。
+            market_df = fetch_adjusted_daily_bars("^N225", period="3mo")
+            market_position = latest_completed_position(market_df)
+            if market_position is not None:
+                market_as_of = market_df.index[market_position]
+            print(f"株価キャッシュ基準日: {market_as_of}")
+        except Exception as error:
+            print(f"⚠️ 市場データ基準日の取得に失敗。銘柄ごとに差分更新します: {error}")
         frames = {}
         error_count = 0
         for index, ticker in enumerate(unique_tickers, start=1):
-            if index > 1:
-                time.sleep(0.2)
             try:
                 # RSI用指標もここで計算し、そのままレンジ戦略にも共有する。
-                frames[ticker] = fetch_and_calculate_indicators(ticker, period=period)
+                frames[ticker] = fetch_and_calculate_indicators(
+                    ticker, period=period, market_as_of=market_as_of
+                )
             except Exception as error:
                 error_count += 1
                 if error_count <= 5:
@@ -373,6 +392,12 @@ def run_daily(
         print(
             f"共通株価取得完了: 成功 {len(frames)}銘柄 / 失敗 {error_count}銘柄。"
             "失敗銘柄は各戦略のスクリーニングと台帳更新から除外します。"
+        )
+        cache_stats = get_price_cache_stats()
+        print(
+            "価格キャッシュ: "
+            f"再利用={cache_stats['hit']}件 / 差分更新={cache_stats['incremental']}件 / "
+            f"全期間更新={cache_stats['full_refresh']}件 / エラー={cache_stats['error']}件"
         )
 
         # 検証用のハイブリッド候補は、既存戦略の台帳と分けた資金・建玉で日次追跡する。
@@ -471,7 +496,7 @@ def run_daily(
                 )
             print(gemini_gap_report)
 
-        market_is_favorable, macro_report = check_macro_environment()
+        market_is_favorable, macro_report = check_macro_environment(market_df=market_df)
         print(f"\n{macro_report}\n")
         print("\n--- RSI回復・押し目戦略 ---")
         if market_is_favorable:

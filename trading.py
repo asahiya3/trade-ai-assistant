@@ -62,14 +62,19 @@ load_dotenv()
 # ==========================================
 # 2. マクロ環境（日経平均）のトレンド判定
 # ==========================================
-def check_macro_environment(verbose: bool = True):
+def check_macro_environment(
+    verbose: bool = True, market_df: Optional[pd.DataFrame] = None
+):
     """日経平均株価が25日移動平均線を上回っているか確認する（暴落相場の警戒）"""
     if verbose:
         print("日経平均（マクロ環境）のトレンドを分析中...")
     try:
-        nikkei = yf.Ticker("^N225")
-        # 25日線を計算するため、余裕を持って3ヶ月分のデータを取得
-        df = nikkei.history(period="3mo", auto_adjust=True)
+        if market_df is None:
+            nikkei = yf.Ticker("^N225")
+            # 25日線を計算するため、余裕を持って3ヶ月分のデータを取得
+            df = nikkei.history(period="3mo", auto_adjust=True)
+        else:
+            df = market_df.copy()
         
         if df.empty:
             return False, "日経平均のデータを取得できないため、安全側に倒して新規買いを見送ります。"
@@ -97,10 +102,16 @@ def check_macro_environment(verbose: bool = True):
 # ==========================================
 # 3. スクリーニング機能（テクニカル計算と銘柄抽出）
 # ==========================================
-def fetch_and_calculate_indicators(ticker_symbol: str, period: str = "1y") -> pd.DataFrame:
+def fetch_and_calculate_indicators(
+    ticker_symbol: str,
+    period: str = "1y",
+    market_as_of: Optional[object] = None,
+) -> pd.DataFrame:
     """指定した銘柄の株価データを取得し、各種テクニカル指標と売買シグナルを計算する"""
     # 分割・配当調整後の価格を取得し、両戦略で共通の指標を追加する。
-    df = add_common_indicators(fetch_adjusted_daily_bars(ticker_symbol, period))
+    df = add_common_indicators(
+        fetch_adjusted_daily_bars(ticker_symbol, period, market_as_of=market_as_of)
+    )
 
     # 前日のデータを取得（トレンド判定・窓開け暴落判定用）
     sma25_yesterday = df["SMA25"].shift(1)

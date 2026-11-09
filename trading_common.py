@@ -1,8 +1,13 @@
 """複数の売買戦略で共有する日本株データ・価格処理。"""
 
-from datetime import datetime, time as datetime_time
+from datetime import date, datetime, time as datetime_time, timedelta
+import atexit
 import json
 import math
+import os
+import re
+import sqlite3
+import time
 from typing import Optional
 from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
@@ -20,6 +25,15 @@ DEFAULT_MIN_MEDIAN_TURNOVER_YEN = MIN_MEDIAN_TURNOVER_YEN
 TSE_TIMEZONE = ZoneInfo("Asia/Tokyo")
 TSE_TIMEZONE_NAME = "Asia/Tokyo"
 TSE_DAILY_BAR_CUTOFF = datetime_time(15, 35)
+DEFAULT_DAILY_PRICE_CACHE_DB = os.environ.get(
+    "DAILY_PRICE_CACHE_DB", "daily_price_cache.sqlite3"
+)
+PRICE_CACHE_FULL_REFRESH_DAYS = 30
+YFINANCE_REQUEST_DELAY_SECONDS = 0.2
+
+_PRICE_CACHE_CONNECTION = None
+_PRICE_CACHE_CONNECTION_PATH = None
+_PRICE_CACHE_STATS = {"hit": 0, "incremental": 0, "full_refresh": 0, "error": 0}
 
 # TOPIX500銘柄にも適用可能な「その他の銘柄」の呼値を保守的に使う。
 # JPXの制度変更予定（2027-03-01）後は見直しが必要。
@@ -67,12 +81,352 @@ def latest_completed_position(
     return len(df) - 1
 
 
-def fetch_adjusted_daily_bars(ticker_symbol: str, period: str = "1y") -> pd.DataFrame:
-    """分割・配当調整後の日足OHLCVを取得する。"""
-    df = yf.Ticker(ticker_symbol).history(period=period, auto_adjust=True)
-    if df.empty:
-        raise ValueError(f"データが取得できませんでした: {ticker_symbol}")
-    return df
+def _price_cache_connection():
+    """プロセス内で共有するSQLite価格キャッシュ接続を返す。"""
+    global _PRICE_CACHE_CONNECTION, _PRICE_CACHE_CONNECTION_PATH
+    cache_path = os.environ.get(
+        "DAILY_PRICE_CACHE_DB", DEFAULT_DAILY_PRICE_CACHE_DB
+    )
+    if _PRICE_CACHE_CONNECTION is not None and _PRICE_CACHE_CONNECTION_PATH != cache_path:
+        _PRICE_CACHE_CONNECTION.close()
+        _PRICE_CACHE_CONNECTION = None
+
+    if _PRICE_CACHE_CONNECTION is None:
+        _PRICE_CACHE_CONNECTION = sqlite3.connect(cache_path, timeout=30)
+        _PRICE_CACHE_CONNECTION.execute("PRAGMA journal_mode=DELETE")
+        _PRICE_CACHE_CONNECTION.execute("PRAGMA synchronous=NORMAL")
+        _PRICE_CACHE_CONNECTION.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS daily_bars (
+                ticker TEXT NOT NULL,
+                bar_date TEXT NOT NULL,
+                bar_timestamp TEXT NOT NULL,
+                open REAL,
+                high REAL,
+                low REAL,
+                close REAL,
+                volume REAL,
+                dividends REAL NOT NULL DEFAULT 0,
+                stock_splits REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (ticker, bar_date)
+            );
+            CREATE INDEX IF NOT EXISTS idx_daily_bars_ticker_date
+                ON daily_bars (ticker, bar_date);
+            CREATE TABLE IF NOT EXISTS daily_bars_metadata (
+                ticker TEXT PRIMARY KEY,
+                requested_period TEXT NOT NULL,
+                last_full_refresh TEXT NOT NULL,
+                last_update TEXT NOT NULL,
+                timezone_name TEXT
+            );
+            """
+        )
+        metadata_columns = {
+            row[1]
+            for row in _PRICE_CACHE_CONNECTION.execute(
+                "PRAGMA table_info(daily_bars_metadata)"
+            ).fetchall()
+        }
+        if "timezone_name" not in metadata_columns:
+            _PRICE_CACHE_CONNECTION.execute(
+                "ALTER TABLE daily_bars_metadata ADD COLUMN timezone_name TEXT"
+            )
+        _PRICE_CACHE_CONNECTION.commit()
+        _PRICE_CACHE_CONNECTION_PATH = cache_path
+    return _PRICE_CACHE_CONNECTION
+
+
+def _close_price_cache_connection():
+    global _PRICE_CACHE_CONNECTION
+    if _PRICE_CACHE_CONNECTION is not None:
+        _PRICE_CACHE_CONNECTION.close()
+        _PRICE_CACHE_CONNECTION = None
+
+
+atexit.register(_close_price_cache_connection)
+
+
+def reset_price_cache_stats() -> None:
+    for key in _PRICE_CACHE_STATS:
+        _PRICE_CACHE_STATS[key] = 0
+
+
+def get_price_cache_stats() -> dict:
+    return dict(_PRICE_CACHE_STATS)
+
+
+def _period_start_date(period: str) -> Optional[date]:
+    match = re.fullmatch(r"(\d+)(d|wk|mo|y)", str(period).strip().lower())
+    if not match:
+        return None
+    amount = int(match.group(1))
+    unit = match.group(2)
+    today = datetime.now(TSE_TIMEZONE).date()
+    if unit == "d":
+        return today - timedelta(days=amount + 7)
+    if unit == "wk":
+        return today - timedelta(weeks=amount, days=7)
+    if unit == "mo":
+        return (pd.Timestamp(today) - pd.DateOffset(months=amount) - pd.Timedelta(days=7)).date()
+    return (pd.Timestamp(today) - pd.DateOffset(years=amount) - pd.Timedelta(days=7)).date()
+
+
+def _cache_rows_to_frame(rows, timezone_name: Optional[str] = None) -> pd.DataFrame:
+    columns = [
+        "bar_timestamp", "Open", "High", "Low", "Close", "Volume",
+        "Dividends", "Stock Splits",
+    ]
+    frame = pd.DataFrame(rows, columns=columns)
+    if frame.empty:
+        return frame
+    frame.index = pd.DatetimeIndex(pd.to_datetime(frame.pop("bar_timestamp")))
+    if timezone_name:
+        if frame.index.tz is None:
+            frame.index = frame.index.tz_localize(timezone_name)
+        else:
+            frame.index = frame.index.tz_convert(timezone_name)
+    frame.index.name = "Date"
+    volume = pd.to_numeric(frame["Volume"], errors="coerce")
+    if volume.notna().all() and (volume % 1 == 0).all():
+        frame["Volume"] = volume.astype("int64")
+    return frame
+
+
+def _public_bar_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """YFinanceの調整済み価格・企業行動列を保ったまま呼び出し元へ返す。"""
+    return frame.copy()
+
+
+def _read_cached_bars(
+    connection,
+    ticker_symbol: str,
+    period: str,
+    timezone_fallback: Optional[str] = None,
+) -> tuple[pd.DataFrame, Optional[str], Optional[str], Optional[str]]:
+    cutoff = _period_start_date(period)
+    if cutoff is None:
+        rows = connection.execute(
+            """SELECT bar_timestamp, open, high, low, close, volume,
+                      dividends, stock_splits
+               FROM daily_bars WHERE ticker=? ORDER BY bar_date""",
+            (ticker_symbol,),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            """SELECT bar_timestamp, open, high, low, close, volume,
+                      dividends, stock_splits
+               FROM daily_bars WHERE ticker=? AND bar_date>=? ORDER BY bar_date""",
+            (ticker_symbol, cutoff.isoformat()),
+        ).fetchall()
+    metadata = connection.execute(
+        "SELECT requested_period, last_full_refresh, timezone_name "
+        "FROM daily_bars_metadata WHERE ticker=?",
+        (ticker_symbol,),
+    ).fetchone()
+    timezone_name = (metadata[2] if metadata is not None else None) or timezone_fallback
+    frame = _cache_rows_to_frame(rows, timezone_name)
+    if metadata is None:
+        return frame, None, None, timezone_name
+    return frame, metadata[0], metadata[1], timezone_name
+
+
+def _frame_timezone_name(frame: pd.DataFrame) -> Optional[str]:
+    timezone = frame.index.tz
+    if timezone is None:
+        return None
+    return (
+        getattr(timezone, "zone", None)
+        or getattr(timezone, "key", None)
+        or str(timezone)
+    )
+
+
+def _save_bars(connection, ticker_symbol: str, frame: pd.DataFrame) -> None:
+    if frame.empty:
+        return
+
+    values = []
+    for timestamp, row in frame.iterrows():
+        stamp = pd.Timestamp(timestamp)
+        bar_date = stamp.date().isoformat()
+        bar_timestamp = stamp.isoformat()
+        values.append(
+            (
+                ticker_symbol,
+                bar_date,
+                bar_timestamp,
+                *[
+                    None if pd.isna(row.get(column)) else float(row.get(column))
+                    for column in ("Open", "High", "Low", "Close", "Volume")
+                ],
+                0.0
+                if pd.isna(row.get("Dividends", 0.0))
+                else float(row.get("Dividends", 0.0)),
+                0.0
+                if pd.isna(row.get("Stock Splits", 0.0))
+                else float(row.get("Stock Splits", 0.0)),
+            )
+        )
+    connection.executemany(
+        """INSERT OR REPLACE INTO daily_bars
+           (ticker, bar_date, bar_timestamp, open, high, low, close, volume,
+            dividends, stock_splits)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        values,
+    )
+
+
+def _contains_corporate_action(frame: pd.DataFrame) -> bool:
+    for column in ("Dividends", "Stock Splits"):
+        if (
+            column in frame
+            and pd.to_numeric(frame[column], errors="coerce")
+            .fillna(0)
+            .ne(0)
+            .any()
+        ):
+            return True
+    return False
+
+
+def _contains_new_corporate_action(
+    frame: pd.DataFrame, cached_frame: Optional[pd.DataFrame]
+) -> bool:
+    if frame.empty:
+        return False
+    if cached_frame is None or cached_frame.empty:
+        return _contains_corporate_action(frame)
+
+    cached_by_date = {
+        pd.Timestamp(timestamp).date(): row
+        for timestamp, row in cached_frame.iterrows()
+    }
+    for timestamp, row in frame.iterrows():
+        cached_row = cached_by_date.get(pd.Timestamp(timestamp).date())
+        for column in ("Dividends", "Stock Splits"):
+            current_value = pd.to_numeric(
+                pd.Series([row.get(column, 0.0)]), errors="coerce"
+            ).fillna(0.0).iloc[0]
+            if current_value == 0:
+                continue
+            if cached_row is None:
+                return True
+            cached_value = pd.to_numeric(
+                pd.Series([cached_row.get(column, 0.0)]), errors="coerce"
+            ).fillna(0.0).iloc[0]
+            if not math.isclose(
+                float(current_value), float(cached_value), rel_tol=0.0, abs_tol=1e-12
+            ):
+                return True
+    return False
+
+
+def _merge_bar_frames(*frames: pd.DataFrame) -> pd.DataFrame:
+    non_empty = [frame for frame in frames if frame is not None and not frame.empty]
+    if not non_empty:
+        return pd.DataFrame()
+    merged = pd.concat(non_empty).sort_index()
+    return merged.loc[~merged.index.duplicated(keep="last")]
+
+
+def fetch_adjusted_daily_bars(
+    ticker_symbol: str,
+    period: str = "1y",
+    market_as_of: Optional[object] = None,
+) -> pd.DataFrame:
+    """調整済み日足をSQLiteに保存し、既存銘柄は必要な日だけ差分更新する。
+
+    日経平均などで取得済みの最新取引日を market_as_of に渡すと、キャッシュが
+    その日まで揃っている銘柄はYahoo Financeへ問い合わせず、価格データの読込だけで済む。
+    調整価格の修正に備え、銘柄ごとに30〜59日ごとと配当・分割検出時には指定期間を再取得する。
+    """
+    connection = _price_cache_connection()
+    timezone_fallback = (
+        TSE_TIMEZONE_NAME
+        if ticker_symbol == "^N225" or ticker_symbol.endswith(".T")
+        else None
+    )
+    cached, cached_period, last_full_refresh, cached_timezone = _read_cached_bars(
+        connection, ticker_symbol, period, timezone_fallback=timezone_fallback
+    )
+    cached_latest = cached.index[-1].date() if not cached.empty else None
+    expected_date = None
+    if market_as_of is not None:
+        expected_date = pd.Timestamp(market_as_of).date()
+
+    today_text = datetime.now(TSE_TIMEZONE).date().isoformat()
+    full_refresh_due = not cached_period or cached_period != period or not last_full_refresh
+    if last_full_refresh:
+        try:
+            refresh_date = date.fromisoformat(last_full_refresh)
+            ticker_refresh_interval = PRICE_CACHE_FULL_REFRESH_DAYS + (
+                sum(ord(character) for character in ticker_symbol) % 30
+            )
+            full_refresh_due = full_refresh_due or (
+                (datetime.now(TSE_TIMEZONE).date() - refresh_date).days
+                >= ticker_refresh_interval
+            )
+        except ValueError:
+            full_refresh_due = True
+
+    if (
+        not cached.empty
+        and not full_refresh_due
+        and expected_date is not None
+        and cached_latest is not None
+        and cached_latest == expected_date
+    ):
+        _PRICE_CACHE_STATS["hit"] += 1
+        return _public_bar_frame(cached)
+
+    try:
+        ticker = yf.Ticker(ticker_symbol)
+        if full_refresh_due or cached.empty:
+            if YFINANCE_REQUEST_DELAY_SECONDS > 0:
+                time.sleep(YFINANCE_REQUEST_DELAY_SECONDS)
+            fetched = ticker.history(period=period, auto_adjust=True, actions=True)
+            full_refresh = True
+        else:
+            if YFINANCE_REQUEST_DELAY_SECONDS > 0:
+                time.sleep(YFINANCE_REQUEST_DELAY_SECONDS)
+            fetched = ticker.history(period="1mo", auto_adjust=True, actions=True)
+            full_refresh = _contains_new_corporate_action(fetched, cached)
+            if full_refresh:
+                if YFINANCE_REQUEST_DELAY_SECONDS > 0:
+                    time.sleep(YFINANCE_REQUEST_DELAY_SECONDS)
+                fetched = ticker.history(period=period, auto_adjust=True, actions=True)
+
+        if fetched.empty:
+            if not cached.empty and (
+                expected_date is None
+                or (cached_latest is not None and cached_latest >= expected_date)
+            ):
+                _PRICE_CACHE_STATS["hit"] += 1
+                return _public_bar_frame(cached)
+            raise ValueError(f"データが取得できませんでした: {ticker_symbol}")
+
+        if full_refresh:
+            connection.execute("DELETE FROM daily_bars WHERE ticker=?", (ticker_symbol,))
+            merged = fetched.sort_index()
+            _PRICE_CACHE_STATS["full_refresh"] += 1
+        else:
+            merged = _merge_bar_frames(cached, fetched)
+            _PRICE_CACHE_STATS["incremental"] += 1
+
+        _save_bars(connection, ticker_symbol, merged)
+        full_date = today_text if full_refresh else (last_full_refresh or today_text)
+        timezone_name = _frame_timezone_name(fetched) or cached_timezone or timezone_fallback
+        connection.execute(
+            """INSERT OR REPLACE INTO daily_bars_metadata
+               (ticker, requested_period, last_full_refresh, last_update, timezone_name)
+               VALUES (?, ?, ?, ?, ?)""",
+            (ticker_symbol, period, full_date, today_text, timezone_name),
+        )
+        connection.commit()
+        return _public_bar_frame(merged)
+    except Exception:
+        _PRICE_CACHE_STATS["error"] += 1
+        raise
 
 
 def add_common_indicators(df: pd.DataFrame) -> pd.DataFrame:

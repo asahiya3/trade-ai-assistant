@@ -12,6 +12,10 @@ venv/
 # Macのシステムファイル
 .DS_Store
 
+# 日次スクリーニングで共有する分割・配当調整済み株価キャッシュ
+daily_price_cache.sqlite3
+daily_price_cache.sqlite3-*
+
 # ペーパートレードのローカル記録（APIや口座情報は含まないが、個人の取引記録を除外）
 paper_trades*.sqlite3
 paper_trades*.sqlite3-*
