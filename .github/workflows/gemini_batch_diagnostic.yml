@@ -1,0 +1,75 @@
+name: Gemini Batch Diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gemini-batch-diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: リポジトリをチェックアウト
+        uses: actions/checkout@v4
+
+      - name: Python 3.12 のセットアップ
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Gemini SDK のインストール
+        run: python -m pip install --upgrade google-genai
+
+      - name: 保存済み13候補を本番と同じ一括判定へ送信
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_BATCH_MODEL: gemini-3.5-flash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import sqlite3
+          from pathlib import Path
+
+          from gemini_paper_filter import GeminiBatchCoordinator
+
+          api_key = os.environ.get("GEMINI_API_KEY")
+          if not api_key:
+              raise SystemExit("GEMINI_API_KEY が Actions Secret から渡されていません")
+
+          fixture_path = Path("diagnostics/gemini_batch_candidates_55-1.json")
+          fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+          candidate_count = sum(len(batch["candidates"]) for batch in fixture["batches"])
+          if candidate_count != 13:
+              raise SystemExit(f"診断候補数が13件ではありません: {candidate_count}")
+
+          # データベースはメモリ内だけ。本番・比較台帳やLINE通知には接続しません。
+          diagnostic_db = sqlite3.connect(":memory:")
+          try:
+              coordinator = GeminiBatchCoordinator()
+              for batch in fixture["batches"]:
+                  coordinator.submit(
+                      batch["strategy_key"],
+                      batch["candidates"],
+                      diagnostic_db,
+                      lambda candidate: None,
+                  )
+
+              api_calls = coordinator.flush()
+              results = diagnostic_db.execute(
+                  "SELECT decision, COUNT(*) FROM gemini_candidate_judgments "
+                  "GROUP BY decision ORDER BY decision"
+              ).fetchall()
+              result_count = sum(count for _, count in results)
+              errors = sum(count for decision, count in results if decision == "error")
+              print(f"診断候補={candidate_count}件 / API呼出={api_calls}回 / 判定記録={result_count}件")
+              print(f"判定集計={results}")
+
+              if result_count != candidate_count or errors:
+                  raise SystemExit("一括判定が完了しませんでした。上のGeminiエラーを確認してください")
+              print("Gemini batch diagnostic succeeded: all 13 candidates received a decision.")
+          finally:
+              diagnostic_db.close()
+          PY
