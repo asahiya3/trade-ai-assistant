@@ -15,7 +15,8 @@ from google.genai import types
 
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash"
-GEMINI_BATCH_SIZE = 30
+# Actionsで13候補を一括送信すると503が続いたため、小分けにして負荷を抑える。
+GEMINI_BATCH_SIZE = 5
 GEMINI_PROMPT_VERSION = "strategy-paper-filter-batched-v2"
 GEMINI_MAX_ATTEMPTS = 3
 GEMINI_RETRY_BASE_SECONDS = 2.0
