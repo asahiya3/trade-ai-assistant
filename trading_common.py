@@ -397,11 +397,14 @@ def fetch_adjusted_daily_bars(
         _PRICE_CACHE_STATS["hit"] += 1
         return _public_bar_frame(cached)
 
-    # 同じ市場日をすでに確認した銘柄は、同日中の再実行では再照会しない。
-    # 新しい市場日・期間変更・定期全更新期限では通常の取得経路を優先する。
+    # 基準日を決める日経平均は同日でも再確認する。深夜実行後に市場が
+    # 引けた場合、新しい基準日を検出して個別銘柄の差分更新へ進めるため。
+    # 個別銘柄は同じ市場日を確認済みなら、同日中の再実行では再照会しない。
+    # 期間変更・定期全更新期限では通常の取得経路を優先する。
     if (
         not cached.empty
         and not full_refresh_due
+        and ticker_symbol != "^N225"
         and last_checked_as_of == check_key
     ):
         _PRICE_CACHE_STATS["same_as_of_skip"] += 1
