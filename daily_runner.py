@@ -558,9 +558,8 @@ def run_daily(
         print(range_report)
 
         print("\n--- ローソク足パターン戦略 ---")
-        # 旧・通常ローソク足Gemini台帳の保有中/注文待ちは更新するが、
-        # 旧・通常条件の比較台帳も既存注文/建玉だけ更新する。
-        # 新規候補は同一条件比較のためシャドー側だけで生成する。
+        # 旧・通常ローソク足台帳は新規候補の記録を停止し、既存注文/建玉だけ更新する。
+        # 新条件の検証は独立したシャドー台帳で継続する。
         if candlestick_gemini_ledger is not None:
             candlestick_gemini_ledger.process_active_data(frames)
         if candlestick_compare_ledger is not None:
@@ -572,8 +571,13 @@ def run_daily(
             verbose=True,
             universe=scan_universe,
             frames=frames,
+            record_new_candidates=False,
         )
         print(candlestick_report)
+        print(
+            "通常ローソク足台帳: 検証終了につき新規記録を停止中。"
+            "既存注文・建玉のみ更新します。"
+        )
 
         if candlestick_shadow_ledger is not None:
             shadow_report = run_candlestick_screening(

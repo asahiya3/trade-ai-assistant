@@ -657,6 +657,7 @@ def run_screening(
     comparison_ledger: Optional[CandlestickPaperLedger] = None,
     gemini_ledger: Optional[CandlestickGeminiPaperLedger] = None,
     gemini_batch_coordinator: Optional[GeminiBatchCoordinator] = None,
+    record_new_candidates: bool = True,
 ) -> str:
     """日足ローソク足の買いパターンを抽出する。弱気パターンは買い見送りに使う。"""
     if universe is not None:
@@ -743,7 +744,7 @@ def run_screening(
                 min_turnover_yen=min_median_turnover_yen,
             )
             candidates.append(candidate)
-            if paper_ledger is not None:
+            if paper_ledger is not None and record_new_candidates:
                 paper_ledger.record_signal(ticker, name, candidate)
             if comparison_ledger is not None:
                 comparison_ledger.record_signal(ticker, name, candidate)
