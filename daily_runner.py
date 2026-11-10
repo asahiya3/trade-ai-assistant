@@ -7,7 +7,6 @@ from typing import Optional
 from candlestick_trading import (
     DEFAULT_CANDLESTICK_COMPARE_PAPER_DB,
     DEFAULT_CANDLESTICK_GEMINI_PAPER_DB,
-    DEFAULT_CANDLESTICK_PAPER_DB,
     DEFAULT_CANDLESTICK_SHADOW_PAPER_DB,
     DEFAULT_CANDLESTICK_SHADOW_GEMINI_PAPER_DB,
     SHADOW_MAX_ATR_RATIO,
@@ -174,7 +173,6 @@ def run_daily(
     range_legacy_comparison_paper_db: str = DEFAULT_RANGE_LEGACY_COMPARISON_PAPER_DB,
     range_conservative_paper_db: str = DEFAULT_RANGE_CONSERVATIVE_PAPER_DB,
     range_gemini_paper_db: str = DEFAULT_RANGE_GEMINI_PAPER_DB,
-    candlestick_paper_db: str = DEFAULT_CANDLESTICK_PAPER_DB,
     candlestick_shadow_paper_db: str = DEFAULT_CANDLESTICK_SHADOW_PAPER_DB,
     candlestick_compare_paper_db: str = DEFAULT_CANDLESTICK_COMPARE_PAPER_DB,
     candlestick_gemini_paper_db: str = DEFAULT_CANDLESTICK_GEMINI_PAPER_DB,
@@ -206,7 +204,6 @@ def run_daily(
             range_legacy_comparison_paper_db,
             range_conservative_paper_db,
             range_gemini_paper_db,
-            candlestick_paper_db,
             candlestick_shadow_paper_db,
             candlestick_compare_paper_db,
             candlestick_gemini_paper_db,
@@ -216,8 +213,8 @@ def run_daily(
             hybrid_paper_db,
             hybrid_gemini_paper_db,
         }
-    ) != 16:
-        raise ValueError("各戦略・比較条件の16個の台帳には個別のファイルパスが必要です。")
+    ) != 15:
+        raise ValueError("各戦略・比較条件の15個の台帳には個別のファイルパスが必要です。")
 
     if tickers:
         scan_universe = [(ticker, ticker) for ticker in dict.fromkeys(tickers)]
@@ -233,7 +230,6 @@ def run_daily(
     range_legacy_ledger = None
     range_conservative_ledger = None
     range_gemini_ledger = None
-    candlestick_ledger = None
     candlestick_shadow_ledger = None
     candlestick_compare_ledger = None
     candlestick_gemini_ledger = None
@@ -294,13 +290,6 @@ def run_daily(
             initial_capital=paper_initial_capital,
             max_positions=paper_max_positions,
         )
-        candlestick_ledger = CandlestickPaperLedger(
-            candlestick_paper_db,
-            cost_bps_per_side=paper_cost_bps_per_side,
-            shares_per_trade=paper_lot_size,
-            initial_capital=paper_initial_capital,
-            max_positions=paper_max_positions,
-        )
         candlestick_shadow_ledger = CandlestickPaperLedger(
             candlestick_shadow_paper_db,
             cost_bps_per_side=paper_cost_bps_per_side,
@@ -347,7 +336,6 @@ def run_daily(
                 | set(range_legacy_ledger.active_tickers())
                 | set(range_conservative_ledger.active_tickers())
                 | set(range_gemini_ledger.active_tickers())
-                | set(candlestick_ledger.active_tickers())
                 | set(candlestick_shadow_ledger.active_tickers())
                 | set(candlestick_compare_ledger.active_tickers())
                 | set(candlestick_gemini_ledger.active_tickers())
@@ -558,25 +546,22 @@ def run_daily(
         print(range_report)
 
         print("\n--- ローソク足パターン戦略 ---")
-        # 旧・通常ローソク足台帳は新規候補の記録を停止し、既存注文/建玉だけ更新する。
+        # 旧・通常ローソク足台帳は停止済み。候補表示のみを行い、DB記録はしない。
         # 新条件の検証は独立したシャドー台帳で継続する。
         if candlestick_gemini_ledger is not None:
             candlestick_gemini_ledger.process_active_data(frames)
         if candlestick_compare_ledger is not None:
             candlestick_compare_ledger.process_active_data(frames)
         candlestick_report = run_candlestick_screening(
-            paper_ledger=candlestick_ledger,
             period=period,
             min_median_turnover_yen=min_median_turnover_yen,
             verbose=True,
             universe=scan_universe,
             frames=frames,
-            record_new_candidates=False,
         )
         print(candlestick_report)
         print(
-            "通常ローソク足台帳: 検証終了につき新規記録を停止中。"
-            "既存注文・建玉のみ更新します。"
+            "通常ローソク足台帳: 出力・更新を停止中。候補表示のみ行います。"
         )
 
         if candlestick_shadow_ledger is not None:
@@ -631,9 +616,6 @@ def run_daily(
         if range_conservative_ledger is not None:
             range_conservative_ledger.print_summary()
             range_conservative_ledger.close()
-        if candlestick_ledger is not None:
-            candlestick_ledger.print_summary()
-            candlestick_ledger.close()
         if candlestick_shadow_ledger is not None:
             candlestick_shadow_ledger.print_summary()
             candlestick_shadow_ledger.close()
@@ -718,10 +700,6 @@ def main() -> None:
         "--range-gemini-paper-db",
         default=DEFAULT_RANGE_GEMINI_PAPER_DB,
         help="Gemini採用候補だけを記録する保守レンジ独立SQLite台帳",
-    )
-    parser.add_argument(
-        "--candlestick-paper-db", default=DEFAULT_CANDLESTICK_PAPER_DB,
-        help="ローソク足戦略のSQLite台帳",
     )
     parser.add_argument(
         "--candlestick-shadow-paper-db",
@@ -809,7 +787,6 @@ def main() -> None:
             args.range_legacy_comparison_paper_db,
             args.range_conservative_paper_db,
             args.range_gemini_paper_db,
-            args.candlestick_paper_db,
             args.candlestick_shadow_paper_db,
             args.candlestick_compare_paper_db,
             args.candlestick_gemini_paper_db,
@@ -819,8 +796,8 @@ def main() -> None:
             args.hybrid_paper_db,
             args.hybrid_gemini_paper_db,
         }
-    ) < 16:
-        parser.error("各戦略・比較条件の16個の台帳ファイルにはそれぞれ別のパスを指定してください。")
+    ) < 15:
+        parser.error("各戦略・比較条件の15個の台帳ファイルにはそれぞれ別のパスを指定してください。")
 
     print("--- 共有株価データ・新旧レンジ条件比較スクリーニング起動 ---")
     try:
@@ -844,7 +821,6 @@ def main() -> None:
             range_legacy_comparison_paper_db=args.range_legacy_comparison_paper_db,
             range_conservative_paper_db=args.range_conservative_paper_db,
             range_gemini_paper_db=args.range_gemini_paper_db,
-            candlestick_paper_db=args.candlestick_paper_db,
             candlestick_shadow_paper_db=args.candlestick_shadow_paper_db,
             candlestick_compare_paper_db=args.candlestick_compare_paper_db,
             candlestick_gemini_paper_db=args.candlestick_gemini_paper_db,

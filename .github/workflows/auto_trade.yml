@@ -70,7 +70,7 @@ jobs:
           restore-keys: |
             rsi-time-exit-ledger-v1-${{ github.ref_name }}-
 
-      - name: レンジ比較・ローソク足台帳を復元
+      - name: レンジ比較台帳を復元
         uses: actions/cache/restore@v4
         id: restore-additional-ledgers
         with:
@@ -78,12 +78,9 @@ jobs:
             range_paper_trades.sqlite3
             range_paper_trades_legacy_forward.sqlite3
             range_paper_trades_conservative.sqlite3
-            candlestick_paper_trades.sqlite3
-          key: additional-ledgers-v3-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: additional-ledgers-v4-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            additional-ledgers-v3-${{ github.ref_name }}-
-            additional-ledgers-v2-${{ github.ref_name }}-
-            additional-ledgers-v1-${{ github.ref_name }}-
+            additional-ledgers-v4-${{ github.ref_name }}-
 
       - name: ローソク足比較シャドー台帳を復元
         uses: actions/cache/restore@v4
@@ -153,13 +150,27 @@ jobs:
           restore-keys: |
             hybrid-ledger-v1-${{ github.ref_name }}-
 
-      # 旧キャッシュはrangeとcandlestickの2パスで作成されている。
-      # GitHub Actionsのcache versionはpath一覧にも依存するため、新しい4ファイル構成の
-      # キャッシュが見つからない初回移行時だけ旧path構成から履歴を復元する。
-      - name: 旧レンジ・ローソク足台帳の履歴を復元
+      # 既存のv3キャッシュからレンジ履歴だけを引き継ぎ、旧ローソク足DBはdaily_runner起動前に破棄する。
+      - name: 旧キャッシュからレンジ履歴を移行
         if: ${{ steps.restore-additional-ledgers.outputs.cache-matched-key == '' }}
         uses: actions/cache/restore@v4
         id: restore-legacy-additional-ledgers
+        with:
+          path: |
+            range_paper_trades.sqlite3
+            range_paper_trades_legacy_forward.sqlite3
+            range_paper_trades_conservative.sqlite3
+            candlestick_paper_trades.sqlite3
+          key: additional-ledgers-v3-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}-legacy-path-recovery
+          restore-keys: |
+            additional-ledgers-v3-${{ github.ref_name }}-
+            additional-ledgers-v2-${{ github.ref_name }}-
+
+      # v1の古い2ファイル構成からレンジ現行台帳だけを復旧する最後の互換経路。
+      - name: 旧v1キャッシュからレンジ現行台帳を移行
+        if: ${{ steps.restore-additional-ledgers.outputs.cache-matched-key == '' && steps.restore-legacy-additional-ledgers.outputs.cache-matched-key == '' }}
+        uses: actions/cache/restore@v4
+        id: restore-legacy-range-ledger-v1
         with:
           path: |
             range_paper_trades.sqlite3
@@ -168,7 +179,7 @@ jobs:
           restore-keys: |
             additional-ledgers-v1-${{ github.ref_name }}-
 
-      # 入力されたときだけ過去のActions成果物を台帳の基準にし、当日分を再処理してv3キャッシュを更新する。
+      # 入力されたときだけ過去のActions成果物を台帳の基準にし、当日分を再処理してv4キャッシュを更新する。
       - name: 指定したActions成果物から台帳を復元
         id: download-recovery-ledger
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.recovery_run_id != '' && inputs.recovery_artifact_name != '' }}
@@ -189,8 +200,7 @@ jobs:
             paper_trades.sqlite3 \
             range_paper_trades.sqlite3 \
             range_paper_trades_legacy_forward.sqlite3 \
-            range_paper_trades_conservative.sqlite3 \
-            candlestick_paper_trades.sqlite3; do
+            range_paper_trades_conservative.sqlite3; do
             if [[ ! -s "recovery-artifacts/${database}" ]]; then
               echo "::error::復元成果物に ${database} がありません。台帳は上書きしません。"
               exit 1
@@ -200,8 +210,7 @@ jobs:
             paper_trades.sqlite3 \
             range_paper_trades.sqlite3 \
             range_paper_trades_legacy_forward.sqlite3 \
-            range_paper_trades_conservative.sqlite3 \
-            candlestick_paper_trades.sqlite3; do
+            range_paper_trades_conservative.sqlite3; do
             cp "recovery-artifacts/${database}" "${database}"
           done
           if [[ -s recovery-artifacts/paper_trades_time_exit_5d.sqlite3 ]]; then
@@ -257,6 +266,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: 通常ローソク足の旧台帳ファイルを除外
+        run: rm -f candlestick_paper_trades.sqlite3
+
       - name: RSI・レンジ・ローソク足・押し目＋順張りを実行
         env:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
@@ -285,7 +297,7 @@ jobs:
           path: paper_trades_time_exit_5d.sqlite3
           key: ${{ steps.restore-rsi-time-exit-ledger.outputs.cache-primary-key }}
 
-      - name: レンジ比較・ローソク足台帳をキャッシュに保存
+      - name: レンジ比較台帳をキャッシュに保存
         if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
         uses: actions/cache/save@v4
         with:
@@ -293,8 +305,7 @@ jobs:
             range_paper_trades.sqlite3
             range_paper_trades_legacy_forward.sqlite3
             range_paper_trades_conservative.sqlite3
-            candlestick_paper_trades.sqlite3
-          key: ${{ steps.restore-additional-ledgers.outputs.cache-primary-key }}
+          key: additional-ledgers-v4-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: ローソク足比較シャドー台帳をキャッシュに保存
         if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
@@ -360,7 +371,6 @@ jobs:
             range_paper_trades.sqlite3
             range_paper_trades_legacy_forward.sqlite3
             range_paper_trades_conservative.sqlite3
-            candlestick_paper_trades.sqlite3
             paper_trades_time_exit_5d.sqlite3
             candlestick_compare_paper_trades.sqlite3
             candlestick_gemini_paper_trades.sqlite3
