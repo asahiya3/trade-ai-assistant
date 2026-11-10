@@ -33,7 +33,13 @@ YFINANCE_REQUEST_DELAY_SECONDS = 0.2
 
 _PRICE_CACHE_CONNECTION = None
 _PRICE_CACHE_CONNECTION_PATH = None
-_PRICE_CACHE_STATS = {"hit": 0, "incremental": 0, "full_refresh": 0, "error": 0}
+_PRICE_CACHE_STATS = {
+    "hit": 0,
+    "same_as_of_skip": 0,
+    "incremental": 0,
+    "full_refresh": 0,
+    "error": 0,
+}
 
 # TOPIX500銘柄にも適用可能な「その他の銘柄」の呼値を保守的に使う。
 # JPXの制度変更予定（2027-03-01）後は見直しが必要。
@@ -117,7 +123,8 @@ def _price_cache_connection():
                 requested_period TEXT NOT NULL,
                 last_full_refresh TEXT NOT NULL,
                 last_update TEXT NOT NULL,
-                timezone_name TEXT
+                timezone_name TEXT,
+                last_checked_as_of TEXT
             );
             """
         )
@@ -130,6 +137,10 @@ def _price_cache_connection():
         if "timezone_name" not in metadata_columns:
             _PRICE_CACHE_CONNECTION.execute(
                 "ALTER TABLE daily_bars_metadata ADD COLUMN timezone_name TEXT"
+            )
+        if "last_checked_as_of" not in metadata_columns:
+            _PRICE_CACHE_CONNECTION.execute(
+                "ALTER TABLE daily_bars_metadata ADD COLUMN last_checked_as_of TEXT"
             )
         _PRICE_CACHE_CONNECTION.commit()
         _PRICE_CACHE_CONNECTION_PATH = cache_path
@@ -202,7 +213,7 @@ def _read_cached_bars(
     ticker_symbol: str,
     period: str,
     timezone_fallback: Optional[str] = None,
-) -> tuple[pd.DataFrame, Optional[str], Optional[str], Optional[str]]:
+) -> tuple[pd.DataFrame, Optional[str], Optional[str], Optional[str], Optional[str]]:
     cutoff = _period_start_date(period)
     if cutoff is None:
         rows = connection.execute(
@@ -219,15 +230,15 @@ def _read_cached_bars(
             (ticker_symbol, cutoff.isoformat()),
         ).fetchall()
     metadata = connection.execute(
-        "SELECT requested_period, last_full_refresh, timezone_name "
+        "SELECT requested_period, last_full_refresh, timezone_name, last_checked_as_of "
         "FROM daily_bars_metadata WHERE ticker=?",
         (ticker_symbol,),
     ).fetchone()
     timezone_name = (metadata[2] if metadata is not None else None) or timezone_fallback
     frame = _cache_rows_to_frame(rows, timezone_name)
     if metadata is None:
-        return frame, None, None, timezone_name
-    return frame, metadata[0], metadata[1], timezone_name
+        return frame, None, None, timezone_name, None
+    return frame, metadata[0], metadata[1], timezone_name, metadata[3]
 
 
 def _frame_timezone_name(frame: pd.DataFrame) -> Optional[str]:
@@ -346,7 +357,13 @@ def fetch_adjusted_daily_bars(
         if ticker_symbol == "^N225" or ticker_symbol.endswith(".T")
         else None
     )
-    cached, cached_period, last_full_refresh, cached_timezone = _read_cached_bars(
+    (
+        cached,
+        cached_period,
+        last_full_refresh,
+        cached_timezone,
+        last_checked_as_of,
+    ) = _read_cached_bars(
         connection, ticker_symbol, period, timezone_fallback=timezone_fallback
     )
     cached_latest = cached.index[-1].date() if not cached.empty else None
@@ -355,6 +372,7 @@ def fetch_adjusted_daily_bars(
         expected_date = pd.Timestamp(market_as_of).date()
 
     today_text = datetime.now(TSE_TIMEZONE).date().isoformat()
+    check_key = expected_date.isoformat() if expected_date is not None else today_text
     full_refresh_due = not cached_period or cached_period != period or not last_full_refresh
     if last_full_refresh:
         try:
@@ -379,6 +397,16 @@ def fetch_adjusted_daily_bars(
         _PRICE_CACHE_STATS["hit"] += 1
         return _public_bar_frame(cached)
 
+    # 同じ市場日をすでに確認した銘柄は、同日中の再実行では再照会しない。
+    # 新しい市場日・期間変更・定期全更新期限では通常の取得経路を優先する。
+    if (
+        not cached.empty
+        and not full_refresh_due
+        and last_checked_as_of == check_key
+    ):
+        _PRICE_CACHE_STATS["same_as_of_skip"] += 1
+        return _public_bar_frame(cached)
+
     try:
         ticker = yf.Ticker(ticker_symbol)
         if full_refresh_due or cached.empty:
@@ -401,6 +429,11 @@ def fetch_adjusted_daily_bars(
                 expected_date is None
                 or (cached_latest is not None and cached_latest >= expected_date)
             ):
+                connection.execute(
+                    "UPDATE daily_bars_metadata SET last_checked_as_of=? WHERE ticker=?",
+                    (check_key, ticker_symbol),
+                )
+                connection.commit()
                 _PRICE_CACHE_STATS["hit"] += 1
                 return _public_bar_frame(cached)
             raise ValueError(f"データが取得できませんでした: {ticker_symbol}")
@@ -418,9 +451,10 @@ def fetch_adjusted_daily_bars(
         timezone_name = _frame_timezone_name(fetched) or cached_timezone or timezone_fallback
         connection.execute(
             """INSERT OR REPLACE INTO daily_bars_metadata
-               (ticker, requested_period, last_full_refresh, last_update, timezone_name)
-               VALUES (?, ?, ?, ?, ?)""",
-            (ticker_symbol, period, full_date, today_text, timezone_name),
+               (ticker, requested_period, last_full_refresh, last_update, timezone_name,
+                last_checked_as_of)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (ticker_symbol, period, full_date, today_text, timezone_name, check_key),
         )
         connection.commit()
         return _public_bar_frame(merged)

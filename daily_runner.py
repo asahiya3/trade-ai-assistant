@@ -396,7 +396,9 @@ def run_daily(
         cache_stats = get_price_cache_stats()
         print(
             "価格キャッシュ: "
-            f"再利用={cache_stats['hit']}件 / 差分更新={cache_stats['incremental']}件 / "
+            f"再利用={cache_stats['hit']}件 / "
+            f"同日再取得回避={cache_stats['same_as_of_skip']}件 / "
+            f"差分更新={cache_stats['incremental']}件 / "
             f"全期間更新={cache_stats['full_refresh']}件 / エラー={cache_stats['error']}件"
         )
 
