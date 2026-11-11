@@ -22,6 +22,7 @@ from trading_common import (
     buy_limit_fill_price,
     latest_completed_position,
     round_tse_price,
+    tse_tick_size,
     trading_date_key,
 )
 DEFAULT_GAP_STRESS_PAPER_DB = "gap_stress_paper_trades.sqlite3"
@@ -35,6 +36,7 @@ MAX_POSITION_WEIGHT = 0.20
 PORTFOLIO_STRESS_CAP_PCT = 0.065
 MIN_DAILY_RANGE_PCT = 0.01
 ENTRY_LIMIT_DISCOUNT = 0.005
+ENTRY_LADDER_STEP_ATR = 0.25
 ALLOCATION_POLICY = "gap_buffer_252"
 SELECTION_POLICY = "recovery_gap"
 MEAN_REVERSION_PROFILE = "r25_d4_t05_h5"
@@ -103,6 +105,30 @@ def _build_gap_exit_plan(entry_price: float, risk_per_share: float) -> Optional[
     actual_risk = entry_price - stop
     target = round_tse_price(entry_price + actual_risk * EXIT_SETTINGS["target_r"], "up")
     return {"stop": stop, "target": target, "risk_per_share": actual_risk}
+
+
+def _build_entry_limit_ladder(base_limit: float, atr: float, shares: int) -> list[float]:
+    """Split a risk-sized order into 100-share limits, spaced by 0.25 ATR."""
+    lots = max(0, int(shares) // LOT_SIZE)
+    if lots == 0 or not np.isfinite(base_limit) or not np.isfinite(atr) or atr <= 0:
+        return []
+
+    prices: list[float] = []
+    for index in range(lots):
+        raw = float(base_limit) - index * float(atr) * ENTRY_LADDER_STEP_ATR
+        if prices:
+            # Keep each tranche at a distinct valid TSE tick, including when ATR is small.
+            min_next = prices[-1] - tse_tick_size(prices[-1])
+            raw = min(raw, min_next)
+        if raw <= 0:
+            break
+        price = round_tse_price(raw, "down")
+        if prices and price >= prices[-1]:
+            price = round_tse_price(prices[-1] - tse_tick_size(prices[-1]), "down")
+        if price <= 0:
+            break
+        prices.append(price)
+    return prices
 
 
 def _recovery_gap_scores(candidates: list[dict]) -> dict[str, float]:
@@ -309,32 +335,69 @@ class GapStressPaperLedger:
                 now = self._now()
                 if bar is None:
                     continue
-                fill = buy_limit_fill_price(bar, float(order["limit_price"]))
-                if fill is None:
+                base_fill = buy_limit_fill_price(bar, float(order["limit_price"]))
+                if base_fill is None:
                     self.db.execute(
                         "UPDATE paper_trades SET status='expired', last_processed_date=?, updated_at=? WHERE id=?",
                         (trading_date_key(date), now, order["id"]),
                     )
                     updates += 1
                     continue
-                shares = self._size_order(order, float(fill), date, frames)
-                if shares <= 0:
+                planned_shares = self._size_order(order, float(base_fill), date, frames)
+                if planned_shares <= 0:
                     self.db.execute(
                         "UPDATE paper_trades SET status='skipped_capacity', skip_reason=?, last_processed_date=?, updated_at=? WHERE id=?",
                         ("保有枠・損失予算・ストレス上限・資金のいずれかにより100株未満", trading_date_key(date), now, order["id"]),
                     )
                     updates += 1
                     continue
+
+                ladder = _build_entry_limit_ladder(
+                    float(order["limit_price"]), float(order["atr"]), planned_shares
+                )
+                filled_legs = []
+                leg_audit = []
+                for leg_index, leg_limit in enumerate(ladder):
+                    leg_fill = buy_limit_fill_price(bar, leg_limit)
+                    leg = {
+                        "leg": leg_index + 1,
+                        "shares": LOT_SIZE,
+                        "limit_price": float(leg_limit),
+                        "fill_price": float(leg_fill) if leg_fill is not None else None,
+                        "status": "filled" if leg_fill is not None else "expired",
+                    }
+                    leg_audit.append(leg)
+                    if leg_fill is not None:
+                        filled_legs.append(leg)
+
+                shares = LOT_SIZE * len(filled_legs)
+                if shares <= 0:
+                    self.db.execute(
+                        "UPDATE paper_trades SET status='expired', last_processed_date=?, updated_at=? WHERE id=?",
+                        (trading_date_key(date), now, order["id"]),
+                    )
+                    updates += 1
+                    continue
+                fill = sum(leg["fill_price"] * leg["shares"] for leg in filled_legs) / shares
                 plan = _build_gap_exit_plan(float(fill), float(order["atr"]) * exit_cfg["stop_atr"])
                 if plan is None:
                     self.db.execute("UPDATE paper_trades SET status='invalid_fill', last_processed_date=?, updated_at=? WHERE id=?",
                                      (trading_date_key(date), now, order["id"]))
                     updates += 1
                     continue
+                try:
+                    features = json.loads(order["selection_features"])
+                except (TypeError, json.JSONDecodeError):
+                    features = {}
+                features["planned_shares"] = int(planned_shares)
+                features["entry_ladder_step_atr"] = ENTRY_LADDER_STEP_ATR
+                features["entry_legs"] = leg_audit
                 self.db.execute(
                     """UPDATE paper_trades SET status='open', shares=?, entry_date=?, entry_price=?,
-                       risk_per_share=?, stop_price=?, target_price=?, holding_days=0, last_processed_date=?, updated_at=? WHERE id=?""",
-                    (shares, trading_date_key(date), fill, float(fill) - float(plan["stop"]), plan["stop"], plan["target"],
+                       risk_per_share=?, stop_price=?, target_price=?, selection_features=?, holding_days=0,
+                       last_processed_date=?, updated_at=? WHERE id=?""",
+                    (shares, trading_date_key(date), fill, float(plan["risk_per_share"]), plan["stop"], plan["target"],
+                     json.dumps(features, ensure_ascii=False, allow_nan=False),
                      trading_date_key(date), now, order["id"]),
                 )
                 updates += 1
@@ -425,7 +488,7 @@ class GapStressPaperLedger:
         lines = [
             "【ギャップ耐性・リスク配分候補（検証中）】",
             "設定: リスク1.5% / 最大5銘柄 / 100株単位 / 最大個別比率20% / ポートフォリオ・ギャップ損失上限6.5%",
-            "約定想定: 片道5bps / 指値はシグナル終値の0.5%下 / 損切り0.75ATR / 利確1.15R / 最大保有7営業日",
+            "約定想定: 片道5bps / 初回指値はシグナル終値の0.5%下、追加100株ごとに0.25ATR下 / 損切り0.75ATR / 利確1.15R / 最大保有7営業日",
             "累計実現損益（手数料控除後）: {:,.0f}円 / 保有中: {}件".format(pnl, len(open_rows)),
             "台帳状態: " + (" / ".join(f"{row['status']}={row['n']}" for row in counts) if counts else "記録なし"),
             "この候補はペーパートレード中で、利益を保証しません。",
@@ -440,7 +503,15 @@ class GapStressPaperLedger:
             lines.append("本日の新規候補: 0件")
         open_by_name = {row["ticker"]: row for row in open_rows}
         for row in open_by_name.values():
-            lines.append(f"保有中: {row['ticker']} {row['shares']}株 / 建値 {row['entry_price']:,.1f}円 / 損切り {row['stop_price']:,.1f}円 / 利確 {row['target_price']:,.1f}円")
+            try:
+                features = json.loads(row["selection_features"])
+            except (TypeError, json.JSONDecodeError):
+                features = {}
+            fills = [leg for leg in features.get("entry_legs", []) if leg.get("status") == "filled"]
+            fill_text = " / 約定内訳: " + "、".join(
+                f"{leg['fill_price']:,.1f}円×{leg['shares']}株" for leg in fills
+            ) if fills else ""
+            lines.append(f"保有中: {row['ticker']} {row['shares']}株 / 建値(加重平均) {row['entry_price']:,.1f}円 / 損切り {row['stop_price']:,.1f}円 / 利確 {row['target_price']:,.1f}円{fill_text}")
         return "\n".join(lines)
 
 
