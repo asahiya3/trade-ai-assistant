@@ -17,6 +17,7 @@ from trading_common import (
     buy_limit_fill_price,
     latest_completed_position,
     round_tse_price,
+    tse_tick_size,
     trading_date_key,
 )
 from gemini_paper_filter import filter_candidates_into_ledger
@@ -43,6 +44,8 @@ MOMENTUM_VOLUME_MULTIPLE = 1.2
 MOMENTUM_CLOSE_LOCATION = 0.70
 MOMENTUM_STOP_ATR = 1.5
 MOMENTUM_TRAIL_ATR = 3.0
+ENTRY_LIMIT_DISCOUNT = 0.005
+ENTRY_LADDER_STEP_ATR = 0.25
 
 
 def _bar_value(bar: pd.Series, name: str) -> float:
@@ -59,6 +62,29 @@ def _tradeable(bar: pd.Series) -> bool:
         and min(values[:4]) > 0
         and values[4] > 0
     )
+
+
+def _build_entry_limit_ladder(base_price: float, atr: float, shares: int) -> list[float]:
+    """Split a risk-sized order into 100-share levels, each 0.25 ATR lower."""
+    lots = max(0, int(shares) // LOT_SIZE)
+    if lots == 0 or not np.isfinite(base_price) or not np.isfinite(atr) or atr <= 0:
+        return []
+
+    prices: list[float] = []
+    for index in range(lots):
+        raw = float(base_price) - index * float(atr) * ENTRY_LADDER_STEP_ATR
+        if prices:
+            minimum_next = prices[-1] - tse_tick_size(prices[-1])
+            raw = min(raw, minimum_next)
+        if raw <= 0:
+            break
+        price = round_tse_price(raw, "down")
+        if prices and price >= prices[-1]:
+            price = round_tse_price(prices[-1] - tse_tick_size(prices[-1]), "down")
+        if price <= 0:
+            break
+        prices.append(price)
+    return prices
 
 
 def _closed_row(df: pd.DataFrame) -> pd.DataFrame:
@@ -429,22 +455,93 @@ class TrendFollowHybridPaperLedger:
                     updates += 1
                     continue
             nav = self._nav(bars, use_open=True)
-            shares, stop, target, skip_reason = self._size_shares(
+            planned_shares, stop, target, skip_reason = self._size_shares(
                 strategy_type, float(entry), float(order["signal_atr"]), nav
             )
-            if shares <= 0:
+            if planned_shares <= 0:
                 self.db.execute(
                     "UPDATE paper_trades SET status='skipped_risk',skip_reason=?,last_processed_date=?,updated_at=? WHERE id=?",
                     (skip_reason or "リスク上限", date_key, now, order["id"]),
                 )
                 updates += 1
                 continue
+
+            ladder_base = (
+                float(order["limit_price"])
+                if strategy_type == "pullback" and order["limit_price"] is not None
+                else float(entry)
+            )
+            ladder = _build_entry_limit_ladder(
+                ladder_base, float(order["signal_atr"]), planned_shares
+            )
+            filled_legs = []
+            leg_audit = []
+            for leg_index, leg_limit in enumerate(ladder):
+                if leg_index == 0:
+                    # The first tranche keeps the strategy's original execution:
+                    # pullback limit fill, or momentum's next-session opening fill.
+                    leg_fill = float(entry)
+                else:
+                    leg_fill = buy_limit_fill_price(bar, leg_limit)
+                leg = {
+                    "leg": leg_index + 1,
+                    "shares": LOT_SIZE,
+                    "order_type": "market_open" if strategy_type == "momentum" and leg_index == 0 else "limit",
+                    "limit_price": (
+                        None if strategy_type == "momentum" and leg_index == 0
+                        else float(leg_limit)
+                    ),
+                    "fill_price": float(leg_fill) if leg_fill is not None else None,
+                    "status": "filled" if leg_fill is not None else "unfilled",
+                }
+                leg_audit.append(leg)
+                if leg_fill is not None:
+                    filled_legs.append(leg)
+
+            shares = LOT_SIZE * len(filled_legs)
+            if shares <= 0:
+                self.db.execute(
+                    "UPDATE paper_trades SET status='expired',skip_reason=?,last_processed_date=?,updated_at=? WHERE id=?",
+                    ("段階指値がすべて未約定", date_key, now, order["id"]),
+                )
+                updates += 1
+                continue
+
+            # Stops and targets follow the actual weighted-average fill, while the
+            # total shares remain capped by the original risk-based sizing result.
+            entry = sum(
+                float(leg["fill_price"]) * int(leg["shares"]) for leg in filled_legs
+            ) / shares
+            stop_atr = PULLBACK_STOP_ATR if strategy_type == "pullback" else MOMENTUM_STOP_ATR
+            stop = round_tse_price(
+                entry - float(order["signal_atr"]) * stop_atr, "down"
+            )
+            if stop <= 0 or stop >= entry:
+                self.db.execute(
+                    "UPDATE paper_trades SET status='skipped_risk',skip_reason=?,last_processed_date=?,updated_at=? WHERE id=?",
+                    ("約定加重平均から有効な損切り価格を計算できない", date_key, now, order["id"]),
+                )
+                updates += 1
+                continue
+            risk_per_share = float(entry) - float(stop)
+            target = (
+                round_tse_price(entry + risk_per_share * PULLBACK_TARGET_R, "up")
+                if strategy_type == "pullback" else None
+            )
+            try:
+                features = json.loads(order["selection_features"])
+            except (TypeError, json.JSONDecodeError):
+                features = {}
+            features["planned_shares"] = int(planned_shares)
+            features["entry_ladder_step_atr"] = ENTRY_LADDER_STEP_ATR
+            features["entry_legs"] = leg_audit
             self.db.execute(
                 """UPDATE paper_trades SET status='open',entry_date=?,entry_price=?,risk_per_share=?,
                    initial_stop_price=?,stop_price=?,target_price=?,shares=?,holding_days=0,high_close=?,
-                   last_processed_date=?,updated_at=? WHERE id=?""",
-                (date_key, float(entry), float(entry) - float(stop), stop, stop, target, shares,
-                 float(entry), date_key, now, order["id"]),
+                   selection_features=?,last_processed_date=?,updated_at=? WHERE id=?""",
+                (date_key, float(entry), risk_per_share, stop, stop, target, shares,
+                 float(entry), json.dumps(features, ensure_ascii=False, allow_nan=True),
+                 date_key, now, order["id"]),
             )
             filled_ids.add(int(order["id"]))
             updates += 1
@@ -511,7 +608,9 @@ class TrendFollowHybridPaperLedger:
                     "signal_atr": _bar_value(row, "ATR14"),
                     "signal_atr_ratio": _bar_value(row, "ATR_Ratio"),
                     "limit_price": (
-                        round_tse_price(_bar_value(row, "Close") * 0.995, "down")
+                        round_tse_price(
+                            _bar_value(row, "Close") * (1 - ENTRY_LIMIT_DISCOUNT), "down"
+                        )
                         if strategy == "pullback" else None
                     ),
                     "turnover": _bar_value(row, "Turnover_Median20"),
@@ -710,7 +809,24 @@ class TrendFollowHybridPaperLedger:
             exit_text = f"損切り {row['stop_price']:,.1f}円"
             if row["target_price"] is not None:
                 exit_text += f" / 利確 {row['target_price']:,.1f}円"
-            lines = f"保有中: {row['ticker']} {tag} {row['shares']}株 / 建値 {row['entry_price']:,.1f}円 / {exit_text}"
+            try:
+                features = json.loads(row["selection_features"])
+            except (TypeError, json.JSONDecodeError):
+                features = {}
+            filled_legs = [
+                leg for leg in features.get("entry_legs", [])
+                if leg.get("status") == "filled"
+            ]
+            fill_text = ""
+            if filled_legs:
+                fill_text = " / 約定内訳: " + "、".join(
+                    f"{leg['fill_price']:,.1f}円×{leg['shares']}株"
+                    for leg in filled_legs
+                )
+            lines = (
+                f"保有中: {row['ticker']} {tag} {row['shares']}株 / "
+                f"建値(加重平均) {row['entry_price']:,.1f}円 / {exit_text}{fill_text}"
+            )
             if row["strategy_type"] == "momentum":
                 lines += f" / ATR追随 {MOMENTUM_TRAIL_ATR:g}ATR"
             print(lines)
