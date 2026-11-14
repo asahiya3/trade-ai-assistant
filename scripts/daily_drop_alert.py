@@ -39,6 +39,9 @@ from trading_common import TSE_DAILY_BAR_CUTOFF, TSE_TIMEZONE
 DEFAULT_PRICE_DB = os.environ.get(
     "DAILY_PRICE_CACHE_DB", str(PROJECT_ROOT / "daily_price_cache.sqlite3")
 )
+DEFAULT_OUTCOME_DB = os.environ.get(
+    "DROP_5PCT_OUTCOME_DB", str(PROJECT_ROOT / "drop_5pct_outcomes.sqlite3")
+)
 DROP_THRESHOLD = 0.05
 MAX_LINE_TEXT_LENGTH = 4_500
 LINE_MAX_MESSAGES_PER_REQUEST = 5
@@ -702,6 +705,177 @@ def _build_line_report(candidates: list[dict[str, Any]], as_of: str) -> str:
     return "\n".join(lines)
 
 
+def _update_outcome_ledger(
+    *,
+    price_db: Path,
+    outcome_db: Path,
+    candidates: list[dict[str, Any]],
+    as_of: str,
+) -> str:
+    """Record drop signals and resolve each one against the next TSE session high."""
+    outcome_db.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(outcome_db, timeout=30)
+    connection.row_factory = sqlite3.Row
+    price_connection = sqlite3.connect(
+        f"file:{price_db}?mode=ro", uri=True, timeout=30
+    )
+    price_connection.row_factory = sqlite3.Row
+    resolved_this_run = 0
+    try:
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS drop_outcomes (
+                signal_date TEXT NOT NULL,
+                ticker TEXT NOT NULL,
+                company_name TEXT,
+                grade TEXT NOT NULL,
+                score REAL,
+                daily_return REAL NOT NULL,
+                signal_close REAL NOT NULL,
+                target_price REAL NOT NULL,
+                next_session_date TEXT,
+                next_high REAL,
+                target_reached INTEGER,
+                recorded_at TEXT NOT NULL,
+                resolved_at TEXT,
+                PRIMARY KEY (signal_date, ticker),
+                CHECK (target_reached IS NULL OR target_reached IN (0, 1))
+            )"""
+        )
+        connection.execute(
+            """CREATE INDEX IF NOT EXISTS idx_drop_outcomes_status_date
+               ON drop_outcomes (target_reached, signal_date)"""
+        )
+
+        # Resolve an old signal only when the next market session has completed
+        # and the matching stock high is present in the shared price cache.
+        pending = connection.execute(
+            """SELECT signal_date, ticker, target_price
+               FROM drop_outcomes
+               WHERE target_reached IS NULL AND signal_date < ?
+               ORDER BY signal_date, ticker""",
+            (as_of,),
+        ).fetchall()
+        now_text = datetime.now(TSE_TIMEZONE).isoformat(timespec="seconds")
+        for row in pending:
+            session = price_connection.execute(
+                """SELECT bar_date FROM daily_bars
+                   WHERE ticker='^N225' AND bar_date>? AND bar_date<=?
+                   ORDER BY bar_date ASC LIMIT 1""",
+                (row["signal_date"], as_of),
+            ).fetchone()
+            if session is None:
+                continue
+            next_date = session["bar_date"]
+            bar = price_connection.execute(
+                """SELECT high FROM daily_bars
+                   WHERE ticker=? AND bar_date=? LIMIT 1""",
+                (row["ticker"], next_date),
+            ).fetchone()
+            next_high = _as_float(bar["high"]) if bar is not None else None
+            if next_high is None:
+                # The cache can lag for an individual issue; retry on the next run.
+                continue
+            target_reached = int(next_high >= float(row["target_price"]))
+            connection.execute(
+                """UPDATE drop_outcomes
+                   SET next_session_date=?, next_high=?, target_reached=?, resolved_at=?
+                   WHERE signal_date=? AND ticker=? AND target_reached IS NULL""",
+                (
+                    next_date,
+                    next_high,
+                    target_reached,
+                    now_text,
+                    row["signal_date"],
+                    row["ticker"],
+                ),
+            )
+            resolved_this_run += 1
+
+        count_before = connection.execute(
+            "SELECT COUNT(*) FROM drop_outcomes WHERE signal_date=?", (as_of,)
+        ).fetchone()[0]
+        for candidate in candidates:
+            grade = candidate.get("grade", {})
+            fundamentals = candidate.get("fundamentals", {})
+            close = float(candidate["close"])
+            connection.execute(
+                """INSERT INTO drop_outcomes (
+                       signal_date, ticker, company_name, grade, score,
+                       daily_return, signal_close, target_price, recorded_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(signal_date, ticker) DO UPDATE SET
+                       company_name=excluded.company_name,
+                       grade=excluded.grade,
+                       score=excluded.score,
+                       daily_return=excluded.daily_return,
+                       signal_close=excluded.signal_close,
+                       target_price=excluded.target_price
+                   WHERE drop_outcomes.target_reached IS NULL""",
+                (
+                    as_of,
+                    candidate["ticker"],
+                    fundamentals.get("company_name") or candidate.get("name"),
+                    grade.get("grade", "低"),
+                    _as_float(grade.get("score")),
+                    float(candidate["daily_return"]),
+                    close,
+                    close * 1.025,
+                    now_text,
+                ),
+            )
+        count_after = connection.execute(
+            "SELECT COUNT(*) FROM drop_outcomes WHERE signal_date=?", (as_of,)
+        ).fetchone()[0]
+        newly_recorded = max(0, count_after - count_before)
+        connection.commit()
+
+        totals = connection.execute(
+            """SELECT COUNT(*) AS total,
+                      SUM(CASE WHEN target_reached IS NOT NULL THEN 1 ELSE 0 END) AS resolved,
+                      SUM(CASE WHEN target_reached=1 THEN 1 ELSE 0 END) AS hits,
+                      SUM(CASE WHEN target_reached=0 THEN 1 ELSE 0 END) AS misses,
+                      SUM(CASE WHEN target_reached IS NULL THEN 1 ELSE 0 END) AS pending
+               FROM drop_outcomes"""
+        ).fetchone()
+        groups = connection.execute(
+            """SELECT grade, COUNT(*) AS resolved,
+                      SUM(target_reached) AS hits
+               FROM drop_outcomes
+               WHERE target_reached IS NOT NULL
+               GROUP BY grade"""
+        ).fetchall()
+    finally:
+        price_connection.close()
+        connection.close()
+
+    resolved = int(totals["resolved"] or 0)
+    hits = int(totals["hits"] or 0)
+    misses = int(totals["misses"] or 0)
+    hit_rate = f"{hits / resolved:.1%}" if resolved else "サンプル蓄積中"
+    above_rate = f"{misses / resolved:.1%}" if resolved else "サンプル蓄積中"
+    lines = [
+        "【5%以上下落・翌取引日高値のペーパーテスト】",
+        f"対象日={as_of} / 今回の候補={len(candidates)} / 新規記録={newly_recorded} / "
+        f"今回確定={resolved_this_run} / 判定待ち={int(totals['pending'] or 0)}",
+        f"累計判定={resolved}件 / 翌日高値が+2.5%目標以上={hits}件（到達率 {hit_rate}）/ "
+        f"終値+2.5%が翌日高値を上回った={misses}件（確率 {above_rate}）",
+    ]
+    by_grade = {row["grade"]: row for row in groups}
+    for grade in ("高", "中", "低"):
+        row = by_grade.get(grade)
+        if row is None:
+            lines.append(f"評価「{grade}」: 判定済み0件")
+            continue
+        n = int(row["resolved"] or 0)
+        grade_hits = int(row["hits"] or 0)
+        grade_misses = n - grade_hits
+        lines.append(
+            f"評価「{grade}」: 判定済み{n}件 / +2.5%到達率 {grade_hits / n:.1%} / "
+            f"目標価格が翌日高値を上回った確率 {grade_misses / n:.1%}"
+        )
+    return "\n".join(lines)
+
+
 def _build_report(
     candidates: list[dict[str, Any]],
     as_of: str,
@@ -821,7 +995,12 @@ def _send_line(text: str) -> None:
         response.raise_for_status()
 
 
-def run(*, price_db: Path, dry_run: bool = False) -> str:
+def run(
+    *,
+    price_db: Path,
+    outcome_db: Path = Path(DEFAULT_OUTCOME_DB),
+    dry_run: bool = False,
+) -> str:
     bars, as_of, scanned_count, stale_count, missing_count = _read_price_db(price_db)
     credit_ratios: dict[str, float] = {}
     if bars:
@@ -888,6 +1067,20 @@ def run(*, price_db: Path, dry_run: bool = False) -> str:
         stale_count=stale_count,
         missing_count=missing_count,
     )
+    try:
+        outcome_report = _update_outcome_ledger(
+            price_db=price_db,
+            outcome_db=outcome_db,
+            candidates=candidates,
+            as_of=as_of,
+        )
+        report = f"{report}\n\n{outcome_report}"
+    except Exception as error:
+        print(
+            "警告: 翌取引日高値のペーパーテスト台帳を更新できませんでした。"
+            f"({type(error).__name__}: {error})",
+            file=sys.stderr,
+        )
     print(report)
     line_report = _build_line_report(candidates, as_of)
     if dry_run:
@@ -909,12 +1102,21 @@ def main() -> None:
         help=f"daily_runner.pyと共有する株価キャッシュ（既定: {DEFAULT_PRICE_DB}）",
     )
     parser.add_argument(
+        "--outcome-db",
+        default=DEFAULT_OUTCOME_DB,
+        help=f"急落候補の翌取引日検証台帳（既定: {DEFAULT_OUTCOME_DB}）",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="LINE送信をせず、抽出結果だけを標準出力に表示する",
     )
     args = parser.parse_args()
-    run(price_db=Path(args.price_db), dry_run=args.dry_run)
+    run(
+        price_db=Path(args.price_db),
+        outcome_db=Path(args.outcome_db),
+        dry_run=args.dry_run,
+    )
 
 
 if __name__ == "__main__":
