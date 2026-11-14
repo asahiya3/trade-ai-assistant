@@ -1,0 +1,773 @@
+#!/usr/bin/env python3
+"""Notify LINE about TSE stocks whose adjusted close fell at least 5% in one day.
+
+Daily OHLCV is read only from the shared daily_price_cache.sqlite3 written by
+daily_runner.py. yfinance is queried only for the fundamentals of the resulting
+drop candidates. The three labels are transparent heuristic grades, not
+historically calibrated next-day probabilities or investment recommendations.
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import os
+import sqlite3
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from dotenv import load_dotenv
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+
+from trading_common import TSE_DAILY_BAR_CUTOFF, TSE_TIMEZONE
+
+
+DEFAULT_PRICE_DB = os.environ.get(
+    "DAILY_PRICE_CACHE_DB", str(PROJECT_ROOT / "daily_price_cache.sqlite3")
+)
+DROP_THRESHOLD = 0.05
+MAX_LINE_TEXT_LENGTH = 4_500
+LINE_MAX_MESSAGES_PER_REQUEST = 5
+FUNDAMENTAL_WORKERS = 3
+
+
+def _as_float(value: Any) -> float | None:
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _read_price_db(path: Path) -> tuple[list[dict[str, Any]], str, int, int, int]:
+    """Read the latest completed daily bars from the shared SQLite price cache."""
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"価格キャッシュがありません: {path}。先にdaily_runner.pyを実行してください。"
+        )
+
+    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=20)
+    connection.row_factory = sqlite3.Row
+    try:
+        tables = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        if "daily_bars" not in tables:
+            raise RuntimeError(f"{path} に daily_bars テーブルがありません。")
+
+        today = datetime.now(TSE_TIMEZONE)
+        market_rows = connection.execute(
+            """SELECT bar_date FROM daily_bars
+               WHERE ticker='^N225' AND bar_date<=?
+               ORDER BY bar_date DESC LIMIT 2""",
+            (today.date().isoformat(),),
+        ).fetchall()
+        if not market_rows:
+            raise RuntimeError(
+                "価格キャッシュに日経平均(^N225)がありません。daily_runner.pyを先に実行してください。"
+            )
+
+        target_date = market_rows[0]["bar_date"]
+        if (
+            target_date == today.date().isoformat()
+            and today.time() < TSE_DAILY_BAR_CUTOFF
+        ):
+            if len(market_rows) < 2:
+                raise RuntimeError("確定済みの日経平均日足が2日分ありません。")
+            target_date = market_rows[1]["bar_date"]
+
+        try:
+            from trading_common import fetch_jpx_stock_universe
+
+            universe = fetch_jpx_stock_universe(verbose=False)
+            name_by_ticker = {ticker: name for ticker, name in universe}
+            tickers = list(name_by_ticker)
+        except Exception as error:
+            # Keep the alert usable if JPX's listing file is temporarily unavailable.
+            tickers = [
+                row[0]
+                for row in connection.execute(
+                    "SELECT DISTINCT ticker FROM daily_bars WHERE ticker LIKE '%.T' ORDER BY ticker"
+                )
+            ]
+            name_by_ticker = {}
+            print(
+                "警告: JPX銘柄一覧を取得できず、価格キャッシュ内の.T銘柄を使います。"
+                f"銘柄の網羅性や普通株以外の混入に注意してください ({error})",
+                file=sys.stderr,
+            )
+
+        available = {
+            row[0]
+            for row in connection.execute(
+                "SELECT DISTINCT ticker FROM daily_bars WHERE ticker LIKE '%.T'"
+            )
+        }
+        tickers = [ticker for ticker in tickers if ticker in available]
+
+        candidates: list[dict[str, Any]] = []
+        stale_count = 0
+        missing_count = 0
+        scanned_count = 0
+        for ticker in tickers:
+            rows = connection.execute(
+                """SELECT bar_date, open, high, low, close, volume
+                   FROM daily_bars
+                   WHERE ticker=? AND bar_date<=?
+                   ORDER BY bar_date DESC LIMIT 26""",
+                (ticker, target_date),
+            ).fetchall()
+            if len(rows) < 2:
+                missing_count += 1
+                continue
+            if rows[0]["bar_date"] != target_date:
+                stale_count += 1
+                continue
+
+            bars = [dict(row) for row in reversed(rows)]
+            current, previous = bars[-1], bars[-2]
+            previous_close = _as_float(previous["close"])
+            close = _as_float(current["close"])
+            if not previous_close or not close or previous_close <= 0:
+                missing_count += 1
+                continue
+            scanned_count += 1
+
+            daily_return = close / previous_close - 1.0
+            if daily_return > -DROP_THRESHOLD:
+                continue
+
+            close_values = np.asarray(
+                [_as_float(bar["close"]) or np.nan for bar in bars], dtype=float
+            )
+            volumes = np.asarray(
+                [_as_float(bar["volume"]) or np.nan for bar in bars], dtype=float
+            )
+            turnovers = close_values * volumes
+            current_volume = _as_float(current["volume"])
+            prev_volumes = volumes[-21:-1]
+            average_prev_volume = (
+                float(np.nanmean(prev_volumes))
+                if np.isfinite(prev_volumes).any()
+                else None
+            )
+            high = _as_float(current["high"])
+            low = _as_float(current["low"])
+            open_price = _as_float(current["open"])
+            intraday_range = (high - low) if high is not None and low is not None else 0.0
+            close_location = (
+                (close - low) / intraday_range if intraday_range > 0 and low is not None else None
+            )
+            sma25 = (
+                float(np.nanmean(close_values[-25:]))
+                if np.isfinite(close_values[-25:]).sum() == 25
+                else None
+            )
+            delta = np.diff(close_values)
+            if len(delta) >= 14:
+                gains = pd.Series(np.clip(delta, 0, None)).ewm(
+                    alpha=1 / 14, adjust=False, min_periods=14
+                ).mean()
+                losses = pd.Series(np.clip(-delta, 0, None)).ewm(
+                    alpha=1 / 14, adjust=False, min_periods=14
+                ).mean()
+                avg_gain = _as_float(gains.iloc[-1])
+                avg_loss = _as_float(losses.iloc[-1])
+                if avg_gain is not None and avg_loss is not None:
+                    rsi14 = (
+                        100.0
+                        if avg_loss == 0 and avg_gain > 0
+                        else 50.0
+                        if avg_loss == 0
+                        else 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+                    )
+                else:
+                    rsi14 = None
+            else:
+                rsi14 = None
+
+            median_turnover20 = (
+                float(np.nanmedian(turnovers[-20:]))
+                if np.isfinite(turnovers[-20:]).sum() == 20
+                else None
+            )
+            volume_ratio = (
+                current_volume / average_prev_volume
+                if current_volume is not None
+                and average_prev_volume is not None
+                and average_prev_volume > 0
+                else None
+            )
+            candidates.append(
+                {
+                    "ticker": ticker,
+                    "name": name_by_ticker.get(ticker, ticker),
+                    "date": target_date,
+                    "daily_return": daily_return,
+                    "open": open_price,
+                    "high": high,
+                    "low": low,
+                    "close": close,
+                    "volume_ratio": volume_ratio,
+                    "close_location": close_location,
+                    "rsi14": rsi14,
+                    "sma25": sma25,
+                    "sma25_deviation": close / sma25 - 1 if sma25 and sma25 > 0 else None,
+                    "median_turnover20": median_turnover20,
+                }
+            )
+        return candidates, target_date, scanned_count, stale_count, missing_count
+    finally:
+        connection.close()
+
+
+def _find_statement_series(
+    frame: Any, row_names: tuple[str, ...]
+) -> pd.Series | None:
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        return None
+    normalized = {
+        str(index).strip().lower().replace(" ", "").replace("_", ""): index
+        for index in frame.index
+    }
+    for row_name in row_names:
+        key = row_name.lower().replace(" ", "").replace("_", "")
+        if key in normalized:
+            series = pd.to_numeric(frame.loc[normalized[key]], errors="coerce").dropna()
+            if series.empty:
+                return None
+            try:
+                return series.sort_index()
+            except TypeError:
+                return series
+    return None
+
+
+def _latest_yoy(frame: Any, row_names: tuple[str, ...]) -> float | None:
+    series = _find_statement_series(frame, row_names)
+    if series is None or len(series) < 2:
+        return None
+    latest, previous = _as_float(series.iloc[-1]), _as_float(series.iloc[-2])
+    if latest is None or previous is None or previous <= 0:
+        return None
+    return latest / previous - 1.0
+
+
+def _fetch_fundamentals(ticker: str) -> dict[str, Any]:
+    """Fetch latest available company fundamentals; missing fields remain None."""
+    result: dict[str, Any] = {
+        "roe": None,
+        "equity_ratio": None,
+        "bps": None,
+        "eps": None,
+        "pbr": None,
+        "trailing_pe": None,
+        "forward_pe": None,
+        "revenue_growth": None,
+        "operating_income_growth": None,
+        "net_income_growth": None,
+        "profit_margin": None,
+        "debt_to_equity": None,
+        "credit_ratio": None,
+        "company_name": ticker,
+        "error": None,
+    }
+    try:
+        instrument = yf.Ticker(ticker)
+        info = instrument.info or {}
+        result["company_name"] = (
+            info.get("longName") or info.get("shortName") or ticker
+        )
+        result["roe"] = _as_float(info.get("returnOnEquity"))
+        result["bps"] = _as_float(info.get("bookValue"))
+        result["eps"] = _as_float(info.get("trailingEps"))
+        result["pbr"] = _as_float(info.get("priceToBook"))
+        result["trailing_pe"] = _as_float(info.get("trailingPE"))
+        result["forward_pe"] = _as_float(info.get("forwardPE"))
+        result["revenue_growth"] = _as_float(info.get("revenueGrowth"))
+        result["operating_income_growth"] = _as_float(
+            info.get("operatingIncomeGrowth")
+        )
+        result["net_income_growth"] = _as_float(info.get("earningsGrowth"))
+        result["profit_margin"] = _as_float(info.get("profitMargins"))
+        result["debt_to_equity"] = _as_float(info.get("debtToEquity"))
+
+        # Do not substitute shortRatio: it is not Japan's margin-trading ratio.
+        for key in ("marginRatio", "margin_ratio", "creditRatio", "credit_ratio"):
+            ratio = _as_float(info.get(key))
+            if ratio is not None:
+                result["credit_ratio"] = ratio
+                break
+
+        try:
+            balance_sheet = instrument.balance_sheet
+        except Exception:
+            balance_sheet = None
+        equity = _find_statement_series(
+            balance_sheet,
+            (
+                "Stockholders Equity",
+                "Total Stockholder Equity",
+                "Total Equity Gross Minority Interest",
+            ),
+        )
+        assets = _find_statement_series(balance_sheet, ("Total Assets",))
+        if equity is not None and assets is not None and len(equity) and len(assets):
+            equity_value = _as_float(equity.iloc[-1])
+            assets_value = _as_float(assets.iloc[-1])
+            if equity_value is not None and assets_value and assets_value > 0:
+                result["equity_ratio"] = equity_value / assets_value
+
+        try:
+            income_stmt = instrument.income_stmt
+        except Exception:
+            income_stmt = None
+        if result["revenue_growth"] is None:
+            result["revenue_growth"] = _latest_yoy(
+                income_stmt, ("Total Revenue", "Operating Revenue", "Revenue")
+            )
+        if result["operating_income_growth"] is None:
+            result["operating_income_growth"] = _latest_yoy(
+                income_stmt, ("Operating Income", "OperatingIncome")
+            )
+        if result["net_income_growth"] is None:
+            result["net_income_growth"] = _latest_yoy(
+                income_stmt, ("Net Income", "Net Income Common Stockholders")
+            )
+    except Exception as error:
+        result["error"] = f"{type(error).__name__}: {str(error)[:240]}"
+    return result
+
+
+def _score_candidate(candidate: dict[str, Any], fundamentals: dict[str, Any]) -> dict[str, Any]:
+    score = 0.0
+    reasons: list[str] = []
+
+    close = candidate["close"]
+    open_price = candidate["open"]
+    location = candidate["close_location"]
+    rsi = candidate["rsi14"]
+    deviation = candidate["sma25_deviation"]
+    volume_ratio = candidate["volume_ratio"]
+    turnover = candidate["median_turnover20"]
+
+    if close is not None and open_price is not None and close > open_price:
+        score += 1.2
+        reasons.append("急落日に陽線")
+    if location is not None:
+        if location >= 0.70:
+            score += 1.0
+            reasons.append("安値から戻して引け")
+        elif location >= 0.50:
+            score += 0.4
+        elif location <= 0.25:
+            score -= 0.7
+            reasons.append("安値圏引け")
+    if rsi is not None:
+        if rsi <= 30:
+            score += 0.8
+            reasons.append("RSI売られ過ぎ")
+        elif rsi <= 40:
+            score += 0.4
+        elif rsi >= 70:
+            score -= 0.5
+    if deviation is not None:
+        if deviation >= 0:
+            score += 0.4
+        elif deviation <= -0.12:
+            score -= 0.5
+            reasons.append("25日線を大きく下回る")
+    if volume_ratio is not None and volume_ratio >= 1.5:
+        if location is not None and location >= 0.5:
+            score += 0.5
+            reasons.append("出来高を伴う戻し")
+        elif location is not None and location <= 0.25:
+            score -= 0.4
+    if turnover is not None:
+        if turnover >= 200_000_000:
+            score += 0.3
+        elif turnover < 20_000_000:
+            score -= 0.8
+            reasons.append("売買代金が小さい")
+
+    scored_fields = 0
+    roe = fundamentals.get("roe")
+    if roe is not None:
+        scored_fields += 1
+        if roe >= 0.10:
+            score += 1.0
+            reasons.append("ROE 10%以上")
+        elif roe >= 0.05:
+            score += 0.5
+        elif roe <= 0:
+            score -= 0.8
+    equity_ratio = fundamentals.get("equity_ratio")
+    if equity_ratio is not None:
+        scored_fields += 1
+        if equity_ratio >= 0.40:
+            score += 0.9
+            reasons.append("自己資本比率40%以上")
+        elif equity_ratio >= 0.25:
+            score += 0.4
+        elif equity_ratio < 0.15:
+            score -= 0.8
+    revenue_growth = fundamentals.get("revenue_growth")
+    operating_growth = fundamentals.get("operating_income_growth")
+    for growth, label in (
+        (revenue_growth, "売上成長"),
+        (operating_growth, "営業利益成長"),
+    ):
+        if growth is not None:
+            scored_fields += 1
+            if growth >= 0.10:
+                score += 0.8
+                reasons.append(f"{label}10%以上")
+            elif growth > 0:
+                score += 0.4
+            elif growth <= -0.10:
+                score -= 0.8
+    net_growth = fundamentals.get("net_income_growth")
+    if net_growth is not None:
+        scored_fields += 1
+        score += 0.4 if net_growth > 0 else -0.5 if net_growth < -0.10 else 0
+
+    eps, bps = fundamentals.get("eps"), fundamentals.get("bps")
+    if eps is not None:
+        scored_fields += 1
+        score += 0.4 if eps > 0 else -0.8
+        if eps > 0:
+            reasons.append("EPS黒字")
+    if bps is not None:
+        scored_fields += 1
+        score += 0.2 if bps > 0 else -0.5
+
+    per = fundamentals.get("forward_pe")
+    if per is None:
+        per = fundamentals.get("trailing_pe")
+    if per is not None:
+        scored_fields += 1
+        if 0 < per <= 15:
+            score += 0.5
+        elif 0 < per <= 25:
+            score += 0.2
+        elif per <= 0:
+            score -= 0.7
+        elif per > 60:
+            score -= 0.4
+
+    pbr = fundamentals.get("pbr")
+    if pbr is not None:
+        scored_fields += 1
+        if 0 < pbr <= 1.5:
+            score += 0.4
+        elif 0 < pbr <= 3:
+            score += 0.2
+        elif pbr > 6:
+            score -= 0.4
+
+    credit_ratio = fundamentals.get("credit_ratio")
+    if credit_ratio is not None:
+        scored_fields += 1
+        if 0 < credit_ratio <= 3:
+            score += 0.3
+        elif credit_ratio > 20:
+            score -= 0.5
+        elif credit_ratio > 10:
+            score -= 0.2
+
+    profit_margin = fundamentals.get("profit_margin")
+    if profit_margin is not None:
+        scored_fields += 1
+        if profit_margin >= 0.10:
+            score += 0.5
+        elif profit_margin > 0:
+            score += 0.2
+        else:
+            score -= 0.7
+    debt_to_equity = fundamentals.get("debt_to_equity")
+    if debt_to_equity is not None:
+        scored_fields += 1
+        if debt_to_equity <= 100:
+            score += 0.3
+        elif debt_to_equity >= 200:
+            score -= 0.5
+
+    drop = candidate["daily_return"]
+    if drop <= -0.12:
+        score -= 0.8
+        reasons.append("下落率が大きく値動きリスク")
+    elif drop <= -0.08:
+        score -= 0.3
+
+    # Require adequate fundamentals before assigning the highest heuristic grade.
+    fundamentals_complete_enough = (
+        scored_fields >= 5 and roe is not None and equity_ratio is not None
+    )
+    if score >= 6.0 and fundamentals_complete_enough and not fundamentals.get("error"):
+        grade = "高"
+    elif score >= 2.4:
+        grade = "中"
+    else:
+        grade = "低"
+    if not reasons:
+        reasons.append("反発確認材料が限られる")
+    return {
+        "grade": grade,
+        "score": round(score, 2),
+        "reasons": reasons[:4],
+        "fundamentals_coverage": scored_fields,
+    }
+
+
+def _format_number(value: Any, suffix: str = "", decimals: int = 1) -> str:
+    number = _as_float(value)
+    return "取得不可" if number is None else f"{number:,.{decimals}f}{suffix}"
+
+
+def _format_pct(value: Any) -> str:
+    number = _as_float(value)
+    return "取得不可" if number is None else f"{number * 100:+.1f}%"
+
+
+def _candidate_block(candidate: dict[str, Any], fundamentals: dict[str, Any], grade: dict[str, Any]) -> str:
+    ticker = candidate["ticker"]
+    name = fundamentals.get("company_name") or candidate["name"] or ticker
+    per = fundamentals.get("forward_pe")
+    per_kind = "予想" if per is not None else "実績"
+    if per is None:
+        per = fundamentals.get("trailing_pe")
+    credit = fundamentals.get("credit_ratio")
+    credit_text = (
+        _format_number(credit, "倍", 2)
+        if credit is not None
+        else "取得不可（yfinance非提供）"
+    )
+    reasons = "、".join(grade["reasons"])
+    close = candidate["close"]
+    plus_2_5_price = close * 1.025
+    return (
+        f"・{name} ({ticker}) | 評価: {grade['grade']}（スコア{grade['score']:.1f}） | "
+        f"前日比 {_format_pct(candidate['daily_return'])} | "
+        f"調整後終値 ¥{close:,.1f} / 終値+2.5%参考価格 ¥{plus_2_5_price:,.1f}\n"
+        f"  RSI14={_format_number(candidate['rsi14'], '', 1)} / "
+        f"25日線乖離={_format_pct(candidate['sma25_deviation'])} / "
+        f"出来高比={_format_number(candidate['volume_ratio'], '倍', 2)} / "
+        f"20日中央値売買代金=¥{_format_number(candidate['median_turnover20'], '', 0)}\n"
+        f"  ROE={_format_pct(fundamentals.get('roe'))} / "
+        f"自己資本比率={_format_pct(fundamentals.get('equity_ratio'))} / "
+        f"BPS=¥{_format_number(fundamentals.get('bps'), '', 1)} / "
+        f"EPS=¥{_format_number(fundamentals.get('eps'), '', 1)}\n"
+        f"  PBR={_format_number(fundamentals.get('pbr'), '倍', 2)} / "
+        f"PER({per_kind})={_format_number(per, '倍', 1)} / "
+        f"売上成長={_format_pct(fundamentals.get('revenue_growth'))} / "
+        f"営業利益成長={_format_pct(fundamentals.get('operating_income_growth'))}\n"
+        f"  純利益成長={_format_pct(fundamentals.get('net_income_growth'))} / "
+        f"利益率={_format_pct(fundamentals.get('profit_margin'))} / "
+        f"負債/自己資本={_format_number(fundamentals.get('debt_to_equity'), '%', 1)}\n"
+        f"  信用倍率={credit_text} / 財務指標取得={grade['fundamentals_coverage']}項目 / "
+        f"主な材料: {reasons}"
+    )
+
+
+def _build_report(
+    candidates: list[dict[str, Any]],
+    as_of: str,
+    scanned_count: int,
+    stale_count: int,
+    missing_count: int,
+) -> str:
+    groups = {"高": [], "中": [], "低": []}
+    for candidate in candidates:
+        groups[candidate["grade"]["grade"]].append(candidate)
+    for group in groups.values():
+        group.sort(key=lambda item: (item["daily_return"], item["ticker"]))
+
+    lines = [
+        f"【5%以上下落銘柄・反発条件スクリーニング】対象日={as_of}",
+        f"対象銘柄={scanned_count} / 5%以上下落={len(candidates)} / "
+        f"株価日付不一致={stale_count} / データ不足={missing_count}",
+        "評価はテクニカル・財務指標に基づくルール分類です。翌日上昇確率を過去検証で校正したものではなく、上昇を保証しません。",
+    ]
+    for grade_name in ("高", "中", "低"):
+        items = groups[grade_name]
+        lines.append(f"\n【反発条件評価: {grade_name}】{len(items)}銘柄")
+        if not items:
+            lines.append("該当なし")
+            continue
+        for candidate in items:
+            lines.append(_candidate_block(candidate, candidate["fundamentals"], candidate["grade"]))
+    if stale_count or missing_count:
+        lines.append(
+            "\n注意: 株価日付不一致・データ不足の銘柄は判定対象に含めていません。"
+        )
+    return "\n".join(lines)
+
+
+def _split_line_text(text: str) -> list[str]:
+    if len(text) <= MAX_LINE_TEXT_LENGTH:
+        return [text]
+    lines = text.splitlines()
+    header = lines[0]
+    chunks: list[str] = []
+    current = header
+    current_heading = ""
+    index = 1
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("【反発条件評価:"):
+            current_heading = line
+            addition = "\n" + line
+            if len(current) + len(addition) > MAX_LINE_TEXT_LENGTH:
+                chunks.append(current)
+                current = header + "（続き）" + addition
+            else:
+                current += addition
+            index += 1
+            continue
+
+        if line.startswith("・"):
+            block_lines = [line]
+            index += 1
+            while index < len(lines) and lines[index].startswith("  "):
+                block_lines.append(lines[index])
+                index += 1
+            block = "\n" + "\n".join(block_lines)
+            if len(current) + len(block) > MAX_LINE_TEXT_LENGTH:
+                chunks.append(current)
+                current = header + "（続き）"
+                if current_heading:
+                    current += "\n" + current_heading
+                current += block
+            else:
+                current += block
+            continue
+
+        addition = "\n" + line
+        if len(current) + len(addition) > MAX_LINE_TEXT_LENGTH:
+            chunks.append(current)
+            current = header + "（続き）"
+            if current_heading:
+                current += "\n" + current_heading
+        current += addition
+        index += 1
+    if current.strip():
+        chunks.append(current)
+    return chunks
+
+
+def _send_line(text: str) -> None:
+    token = os.environ.get("LINE_CHANNEL_ACCESS_TOKEN")
+    user_id = os.environ.get("LINE_USER_ID")
+    if not token or not user_id:
+        raise RuntimeError(
+            "LINE_CHANNEL_ACCESS_TOKEN または LINE_USER_ID が設定されていません。"
+        )
+    chunks = _split_line_text(text)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    url = "https://api.line.me/v2/bot/message/push"
+    for start in range(0, len(chunks), LINE_MAX_MESSAGES_PER_REQUEST):
+        messages = [
+            {"type": "text", "text": part}
+            for part in chunks[start : start + LINE_MAX_MESSAGES_PER_REQUEST]
+        ]
+        response = requests.post(
+            url,
+            headers=headers,
+            json={"to": user_id, "messages": messages},
+            timeout=25,
+        )
+        response.raise_for_status()
+
+
+def run(*, price_db: Path, dry_run: bool = False) -> str:
+    bars, as_of, scanned_count, stale_count, missing_count = _read_price_db(price_db)
+    candidates = []
+    for candidate in bars:
+        candidate["fundamentals"] = {}
+        candidates.append(candidate)
+
+    if candidates:
+        with ThreadPoolExecutor(max_workers=FUNDAMENTAL_WORKERS) as executor:
+            futures = {
+                executor.submit(_fetch_fundamentals, candidate["ticker"]): candidate
+                for candidate in candidates
+            }
+            for future in as_completed(futures):
+                candidate = futures[future]
+                try:
+                    fundamentals = future.result()
+                except Exception as error:
+                    fundamentals = {
+                        "company_name": candidate["name"],
+                        "error": f"{type(error).__name__}: {str(error)[:240]}",
+                    }
+                candidate["fundamentals"] = fundamentals
+                candidate["grade"] = _score_candidate(candidate, fundamentals)
+                if fundamentals.get("error"):
+                    print(
+                        f"財務データ取得警告 ({candidate['ticker']}): "
+                        f"{fundamentals['error']}",
+                        file=sys.stderr,
+                    )
+
+    # JPX names are preferred; use Yahoo names only when the listing lookup did not provide one.
+    for candidate in candidates:
+        fundamentals = candidate["fundamentals"]
+        if candidate["name"] and candidate["name"] != candidate["ticker"]:
+            fundamentals["company_name"] = candidate["name"]
+        elif not fundamentals.get("company_name") or fundamentals.get("company_name") == candidate["ticker"]:
+            fundamentals["company_name"] = candidate["name"]
+
+    report = _build_report(
+        candidates,
+        as_of,
+        scanned_count=scanned_count,
+        stale_count=stale_count,
+        missing_count=missing_count,
+    )
+    print(report)
+    if dry_run:
+        print("\n--dry-run 指定のためLINE送信は行っていません。")
+    else:
+        _send_line(report)
+        print("LINE通知を送信しました。")
+    return report
+
+
+def main() -> None:
+    load_dotenv(PROJECT_ROOT / ".env")
+    parser = argparse.ArgumentParser(
+        description="調整済み株価キャッシュから5%以上下落した日本株を抽出してLINE通知します。"
+    )
+    parser.add_argument(
+        "--price-db",
+        default=DEFAULT_PRICE_DB,
+        help=f"daily_runner.pyと共有する株価キャッシュ（既定: {DEFAULT_PRICE_DB}）",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="LINE送信をせず、抽出結果だけを標準出力に表示する",
+    )
+    args = parser.parse_args()
+    run(price_db=Path(args.price_db), dry_run=args.dry_run)
+
+
+if __name__ == "__main__":
+    main()

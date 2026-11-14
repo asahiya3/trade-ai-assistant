@@ -276,6 +276,13 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python daily_runner.py --paper-trading --period 2y --paper-lot-size 100 --paper-initial-capital 10000000 --paper-max-positions 5 --line-max-candidates 3 --rsi-time-exit-paper-db paper_trades_time_exit_5d.sqlite3 --rsi-time-exit-days 5 --rsi-gemini-paper-db rsi_gemini_paper_trades.sqlite3 --range-paper-db range_paper_trades.sqlite3 --range-legacy-comparison-paper-db range_paper_trades_legacy_forward.sqlite3 --range-conservative-paper-db range_paper_trades_conservative.sqlite3 --range-gemini-paper-db range_paper_trades_gemini.sqlite3 --candlestick-shadow-gemini-paper-db candlestick_shadow_gemini_paper_trades.sqlite3 --gap-stress-paper-db gap_stress_paper_trades.sqlite3 --gap-stress-gemini-paper-db gap_stress_gemini_paper_trades.sqlite3 --hybrid-paper-db trend_follow_hybrid_paper_trades.sqlite3 --hybrid-gemini-paper-db trend_follow_hybrid_gemini_paper_trades.sqlite3
 
+      - name: 5%以上下落銘柄の反発条件をLINE通知
+        continue-on-error: true
+        env:
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
+        run: python scripts/daily_drop_alert.py --price-db daily_price_cache.sqlite3
+
       - name: 調整済み株価キャッシュを保存
         if: ${{ always() && steps.restore-daily-price-cache.outputs.cache-primary-key != '' }}
         uses: actions/cache/save@v4
