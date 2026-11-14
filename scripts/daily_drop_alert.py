@@ -590,7 +590,12 @@ def _build_report(
     missing_count: int,
 ) -> str:
     groups = {"高": [], "中": [], "低": []}
+    negative_score_count = sum(
+        candidate["grade"]["score"] < 0 for candidate in candidates
+    )
     for candidate in candidates:
+        if candidate["grade"]["score"] < 0:
+            continue
         groups[candidate["grade"]["grade"]].append(candidate)
     for group in groups.values():
         group.sort(key=lambda item: (item["daily_return"], item["ticker"]))
@@ -598,6 +603,7 @@ def _build_report(
     lines = [
         f"【5%以上下落銘柄・反発条件スクリーニング】対象日={as_of}",
         f"対象銘柄={scanned_count} / 5%以上下落={len(candidates)} / "
+        f"スコア負値省略={negative_score_count} / 通知対象={len(candidates) - negative_score_count} / "
         f"株価日付不一致={stale_count} / データ不足={missing_count}",
         "評価はテクニカル・財務指標に基づくルール分類です。翌日上昇確率を過去検証で校正したものではなく、上昇を保証しません。",
     ]
