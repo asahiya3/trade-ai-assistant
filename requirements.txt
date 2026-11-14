@@ -6,6 +6,7 @@ openpyxl
 
 # JPXサイトのスクレイピング用
 beautifulsoup4
+pypdf
 
 # Gemini API連携用（最新のGoogle公式ライブラリ）
 google-genai

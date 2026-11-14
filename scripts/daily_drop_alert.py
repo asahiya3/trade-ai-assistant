@@ -10,20 +10,24 @@ historically calibrated next-day probabilities or investment recommendations.
 from __future__ import annotations
 
 import argparse
+from io import BytesIO
 import math
 import os
+import re
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from dotenv import load_dotenv
+from bs4 import BeautifulSoup
 import numpy as np
 import pandas as pd
 import requests
@@ -39,6 +43,10 @@ DROP_THRESHOLD = 0.05
 MAX_LINE_TEXT_LENGTH = 4_500
 LINE_MAX_MESSAGES_PER_REQUEST = 5
 FUNDAMENTAL_WORKERS = 3
+JPX_MARGIN_PAGE_URL = (
+    "https://www.jpx.co.jp/markets/statistics-equities/margin/01.html"
+)
+JPX_MARGIN_PDF_PATTERN = re.compile(r"/(\d{8})_mtall\.pdf(?:$|[?#])", re.IGNORECASE)
 
 
 def _as_float(value: Any) -> float | None:
@@ -234,6 +242,101 @@ def _read_price_db(path: Path) -> tuple[list[dict[str, Any]], str, int, int, int
         connection.close()
 
 
+def _ticker_to_jpx_code(ticker: str) -> str:
+    """Convert a Yahoo Japan ticker such as 1301.T to the exchange code."""
+    return str(ticker).split(".", 1)[0].strip().upper()
+
+
+def _parse_jpx_number(value: Any) -> float | None:
+    if value is None:
+        return None
+    text = str(value).strip().replace(",", "").replace(" ", "")
+    if not text or text in {"-", "－", "―", "*", "＊"}:
+        return None
+    negative = text.startswith("▲") or text.startswith("△")
+    text = text.lstrip("▲△")
+    number = _as_float(text)
+    if number is None:
+        return None
+    return -number if negative else number
+
+
+def _fetch_jpx_credit_ratios(
+    candidate_tickers: list[str],
+) -> tuple[dict[str, float], str, int]:
+    """Download JPX's latest issue-level margin PDF and derive buy/sell ratios.
+
+    The share-count rows are used, not the yen valuation rows. JPX publishes
+    the source as total margin sales and purchases rather than a ratio field.
+    """
+    headers = {"User-Agent": "Mozilla/5.0 (compatible; trade-ai-assistant/1.0)"}
+    page_response = requests.get(JPX_MARGIN_PAGE_URL, headers=headers, timeout=30)
+    page_response.raise_for_status()
+    soup = BeautifulSoup(page_response.content, "html.parser")
+
+    pdf_links: dict[str, str] = {}
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor["href"])
+        match = JPX_MARGIN_PDF_PATTERN.search(href)
+        if match:
+            pdf_links[match.group(1)] = urljoin(JPX_MARGIN_PAGE_URL, href)
+    if not pdf_links:
+        raise RuntimeError("JPXページから銘柄別信用取引残高PDFを見つけられません。")
+
+    as_of = max(pdf_links)
+    pdf_response = requests.get(pdf_links[as_of], headers=headers, timeout=90)
+    pdf_response.raise_for_status()
+    if not pdf_response.content.startswith(b"%PDF"):
+        raise RuntimeError("JPXから取得した銘柄別信用残高ファイルがPDFではありません。")
+
+    required_codes = {_ticker_to_jpx_code(ticker) for ticker in candidate_tickers}
+    code_patterns = {
+        code: re.compile(rf"(?<![0-9A-Z]){re.escape(code)}0(?![0-9A-Z])")
+        for code in required_codes
+    }
+    number_pattern = re.compile(
+        r"(?:▲|△)?\s*(?:\d[\d,]*(?:\.\d+)?%?|[*＊]|[－—-])"
+    )
+    from pypdf import PdfReader
+
+    ratios: dict[str, float] = {}
+    matched_codes: set[str] = set()
+    pdf = PdfReader(BytesIO(pdf_response.content))
+    for page in pdf.pages:
+        page_text = page.extract_text() or ""
+        if not page_text:
+            continue
+        for line in page_text.splitlines():
+            page_codes = [
+                code for code, pattern in code_patterns.items() if pattern.search(line)
+            ]
+            if not page_codes:
+                continue
+            unit_match = re.search(r"株数\s*Shs\.|\bShs\.", line, re.IGNORECASE)
+            if unit_match is None:
+                continue
+
+            # The JPX row starts with total sales, daily change, listed-share
+            # ratio, then total purchases. Use the 1st and 4th values after
+            # the share-count marker; the next line is the yen-value row.
+            values = number_pattern.findall(line[unit_match.end() :])
+            if len(values) < 4:
+                continue
+            sales = _parse_jpx_number(values[0])
+            purchases = _parse_jpx_number(values[3])
+            for code in page_codes:
+                matched_codes.add(code)
+                if sales is not None and purchases is not None and sales > 0:
+                    ratios[code] = purchases / sales
+
+    # Do not silently accept a page/PDF parsing failure for all candidates.
+    if not matched_codes:
+        raise RuntimeError(
+            "JPX信用残高PDFから急落候補の銘柄コードを読み取れませんでした。"
+        )
+    return ratios, as_of, len(ratios)
+
+
 def _find_statement_series(
     frame: Any, row_names: tuple[str, ...]
 ) -> pd.Series | None:
@@ -304,13 +407,6 @@ def _fetch_fundamentals(ticker: str) -> dict[str, Any]:
         result["net_income_growth"] = _as_float(info.get("earningsGrowth"))
         result["profit_margin"] = _as_float(info.get("profitMargins"))
         result["debt_to_equity"] = _as_float(info.get("debtToEquity"))
-
-        # Do not substitute shortRatio: it is not Japan's margin-trading ratio.
-        for key in ("marginRatio", "margin_ratio", "creditRatio", "credit_ratio"):
-            ratio = _as_float(info.get(key))
-            if ratio is not None:
-                result["credit_ratio"] = ratio
-                break
 
         try:
             balance_sheet = instrument.balance_sheet
@@ -549,12 +645,6 @@ def _candidate_block(candidate: dict[str, Any], fundamentals: dict[str, Any], gr
     per_kind = "予想" if per is not None else "実績"
     if per is None:
         per = fundamentals.get("trailing_pe")
-    credit = fundamentals.get("credit_ratio")
-    credit_text = (
-        _format_number(credit, "倍", 2)
-        if credit is not None
-        else "取得不可（yfinance非提供）"
-    )
     reasons = "、".join(grade["reasons"])
     close = candidate["close"]
     plus_2_5_price = close * 1.025
@@ -577,9 +667,39 @@ def _candidate_block(candidate: dict[str, Any], fundamentals: dict[str, Any], gr
         f"  純利益成長={_format_pct(fundamentals.get('net_income_growth'))} / "
         f"利益率={_format_pct(fundamentals.get('profit_margin'))} / "
         f"負債/自己資本={_format_number(fundamentals.get('debt_to_equity'), '%', 1)}\n"
-        f"  信用倍率={credit_text} / 財務指標取得={grade['fundamentals_coverage']}項目 / "
+        f"  信用倍率={_format_number(fundamentals.get('credit_ratio'), '倍', 2)} / "
+        f"財務指標取得={grade['fundamentals_coverage']}項目 / "
         f"主な材料: {reasons}"
     )
+
+
+def _build_line_report(candidates: list[dict[str, Any]], as_of: str) -> str:
+    """Build a compact LINE message containing only high-grade candidates."""
+    high_candidates = [
+        candidate
+        for candidate in candidates
+        if candidate.get("grade", {}).get("grade") == "高"
+    ]
+    high_candidates.sort(key=lambda item: (item["daily_return"], item["ticker"]))
+    lines = [
+        f"【5%以上下落銘柄・反発条件スクリーニング】対象日={as_of}",
+        f"評価「高」: {len(high_candidates)}銘柄",
+        "評価はルール分類で、翌日上昇を保証するものではありません。",
+    ]
+    if not high_candidates:
+        lines.append("評価「高」の候補はありませんでした。")
+        return "\n".join(lines)
+
+    for candidate in high_candidates:
+        fundamentals = candidate.get("fundamentals", {})
+        name = fundamentals.get("company_name") or candidate.get("name") or candidate["ticker"]
+        close = candidate["close"]
+        lines.append(
+            f"・{name} ({candidate['ticker']}) | 評価: 高 | "
+            f"前日比 {_format_pct(candidate['daily_return'])}\n"
+            f"  終値 ¥{close:,.1f} / +2.5%参考価格 ¥{close * 1.025:,.1f}"
+        )
+    return "\n".join(lines)
 
 
 def _build_report(
@@ -703,9 +823,28 @@ def _send_line(text: str) -> None:
 
 def run(*, price_db: Path, dry_run: bool = False) -> str:
     bars, as_of, scanned_count, stale_count, missing_count = _read_price_db(price_db)
+    credit_ratios: dict[str, float] = {}
+    if bars:
+        try:
+            credit_ratios, credit_as_of, credit_count = _fetch_jpx_credit_ratios(
+                [candidate["ticker"] for candidate in bars]
+            )
+            print(
+                "JPX銘柄別信用残高: "
+                f"申込日={credit_as_of} / 信用倍率取得={credit_count}銘柄"
+            )
+        except Exception as error:
+            print(
+                "警告: JPX銘柄別信用残高を取得できませんでした。"
+                f"信用倍率は未取得として評価します ({type(error).__name__}: {error})",
+                file=sys.stderr,
+            )
     candidates = []
     for candidate in bars:
-        candidate["fundamentals"] = {}
+        jpx_code = _ticker_to_jpx_code(candidate["ticker"])
+        candidate["fundamentals"] = {
+            "credit_ratio": credit_ratios.get(jpx_code),
+        }
         candidates.append(candidate)
 
     if candidates:
@@ -723,6 +862,8 @@ def run(*, price_db: Path, dry_run: bool = False) -> str:
                         "company_name": candidate["name"],
                         "error": f"{type(error).__name__}: {str(error)[:240]}",
                     }
+                jpx_code = _ticker_to_jpx_code(candidate["ticker"])
+                fundamentals["credit_ratio"] = credit_ratios.get(jpx_code)
                 candidate["fundamentals"] = fundamentals
                 candidate["grade"] = _score_candidate(candidate, fundamentals)
                 if fundamentals.get("error"):
@@ -748,10 +889,11 @@ def run(*, price_db: Path, dry_run: bool = False) -> str:
         missing_count=missing_count,
     )
     print(report)
+    line_report = _build_line_report(candidates, as_of)
     if dry_run:
         print("\n--dry-run 指定のためLINE送信は行っていません。")
     else:
-        _send_line(report)
+        _send_line(line_report)
         print("LINE通知を送信しました。")
     return report
 
