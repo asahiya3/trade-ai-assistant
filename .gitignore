@@ -23,3 +23,37 @@ range_paper_trades*.sqlite3
 range_paper_trades*.sqlite3-*
 candlestick_paper_trades*.sqlite3
 candlestick_paper_trades*.sqlite3-*
+
+# ローカルの過去株価DBとバックテスト出力（削除せずGitの表示対象から除外）
+/stock_history.sqlite3*
+/research_results/
+/trading_*.csv
+
+# 本番運用では使わない検証用コード・退避版
+/check_models.py
+/portfolio_stress_shadow.py
+/test_ai_logic.py
+/trading_test.py
+/trading_test_best.py
+/trading_common_test.py
+/trading_common_test_best.py
+/scripts/analyze_event_confirmation.py
+/scripts/analyze_event_open_drift.py
+/scripts/convert_jquants_event_exports.py
+/scripts/delay_event_availability.py
+/scripts/download_jquants_event_history.py
+/scripts/filter_jquants_earnings_surprises.py
+/scripts/filter_jquants_positive_dividend_revisions.py
+/scripts/filter_jquants_positive_revisions.py
+/scripts/merge_event_calendars.py
+/scripts/run_clean_monthly_guard_sweep.py
+/scripts/run_clean_target_exit_sweep.py
+/scripts/run_clean_unrestricted_exit_sweep.py
+/scripts/run_daily_lock_sweep.py
+/scripts/run_walkforward_ml_win90.py
+/scripts/run_win_rate_90_backtest.py
+/scripts/select_event_variant_by_training.py
+/scripts/summarize_coverage_window.py
+/scripts/summarize_event_confirmation_variants.py
+/scripts/summarize_monthly_backtests.py
+/scripts/update_nikkei_history.py
