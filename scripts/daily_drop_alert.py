@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from io import BytesIO
+import json
 import math
 import os
 import re
@@ -130,6 +131,29 @@ def _read_price_db(path: Path) -> tuple[list[dict[str, Any]], str, int, int, int
         tickers = [ticker for ticker in tickers if ticker in available]
 
         candidates: list[dict[str, Any]] = []
+        market_rows = connection.execute(
+            """SELECT bar_date, close FROM daily_bars
+               WHERE ticker='^N225' AND bar_date<=?
+               ORDER BY bar_date DESC LIMIT 6""",
+            (target_date,),
+        ).fetchall()
+        market_closes = [_as_float(row["close"]) for row in market_rows]
+        market_daily_return = (
+            market_closes[0] / market_closes[1] - 1
+            if len(market_closes) >= 2
+            and market_closes[0]
+            and market_closes[1]
+            and market_closes[1] > 0
+            else None
+        )
+        market_return5d = (
+            market_closes[0] / market_closes[5] - 1
+            if len(market_closes) >= 6
+            and market_closes[0]
+            and market_closes[5]
+            and market_closes[5] > 0
+            else None
+        )
         stale_count = 0
         missing_count = 0
         scanned_count = 0
@@ -182,6 +206,39 @@ def _read_price_db(path: Path) -> tuple[list[dict[str, Any]], str, int, int, int
             close_location = (
                 (close - low) / intraday_range if intraday_range > 0 and low is not None else None
             )
+            lower_wick_ratio = (
+                (min(open_price, close) - low) / intraday_range
+                if intraday_range > 0
+                and open_price is not None
+                and low is not None
+                else None
+            )
+            upper_wick_ratio = (
+                (high - max(open_price, close)) / intraday_range
+                if intraday_range > 0
+                and open_price is not None
+                and high is not None
+                else None
+            )
+            true_ranges: list[float] = []
+            for index in range(1, len(bars)):
+                bar_high = _as_float(bars[index]["high"])
+                bar_low = _as_float(bars[index]["low"])
+                prior_close = _as_float(bars[index - 1]["close"])
+                if bar_high is None or bar_low is None or prior_close is None:
+                    continue
+                true_ranges.append(
+                    max(
+                        bar_high - bar_low,
+                        abs(bar_high - prior_close),
+                        abs(bar_low - prior_close),
+                    )
+                )
+            atr14 = (
+                float(np.mean(true_ranges[-14:]))
+                if len(true_ranges) >= 14
+                else None
+            )
             sma25 = (
                 float(np.nanmean(close_values[-25:]))
                 if np.isfinite(close_values[-25:]).sum() == 25
@@ -232,12 +289,49 @@ def _read_price_db(path: Path) -> tuple[list[dict[str, Any]], str, int, int, int
                     "high": high,
                     "low": low,
                     "close": close,
+                    "previous_close": previous_close,
+                    "open_gap_return": (
+                        open_price / previous_close - 1
+                        if open_price is not None and previous_close > 0
+                        else None
+                    ),
+                    "intraday_range_pct": (
+                        intraday_range / previous_close
+                        if previous_close > 0 and intraday_range > 0
+                        else None
+                    ),
                     "volume_ratio": volume_ratio,
+                    "average_prev_volume20": average_prev_volume,
+                    "signal_turnover": (
+                        close * current_volume
+                        if current_volume is not None
+                        else None
+                    ),
                     "close_location": close_location,
+                    "lower_wick_ratio": lower_wick_ratio,
+                    "upper_wick_ratio": upper_wick_ratio,
                     "rsi14": rsi14,
+                    "atr14": atr14,
+                    "atr14_ratio": atr14 / close if atr14 is not None and close > 0 else None,
                     "sma25": sma25,
                     "sma25_deviation": close / sma25 - 1 if sma25 and sma25 > 0 else None,
+                    "return5d": (
+                        close / close_values[-6] - 1
+                        if len(close_values) >= 6
+                        and np.isfinite(close_values[-6])
+                        and close_values[-6] > 0
+                        else None
+                    ),
+                    "return20d": (
+                        close / close_values[-21] - 1
+                        if len(close_values) >= 21
+                        and np.isfinite(close_values[-21])
+                        and close_values[-21] > 0
+                        else None
+                    ),
                     "median_turnover20": median_turnover20,
+                    "market_daily_return": market_daily_return,
+                    "market_return5d": market_return5d,
                 }
             )
         return candidates, target_date, scanned_count, stale_count, missing_count
@@ -705,6 +799,157 @@ def _build_line_report(candidates: list[dict[str, Any]], as_of: str) -> str:
     return "\n".join(lines)
 
 
+def _build_signal_feature_snapshot(
+    candidate: dict[str, Any], fundamentals: dict[str, Any]
+) -> str:
+    """Persist signal-time features for later outcome analysis, not as probabilities."""
+    technical_keys = (
+        "daily_return",
+        "open_gap_return",
+        "intraday_range_pct",
+        "volume_ratio",
+        "average_prev_volume20",
+        "signal_turnover",
+        "close_location",
+        "lower_wick_ratio",
+        "upper_wick_ratio",
+        "rsi14",
+        "atr14",
+        "atr14_ratio",
+        "sma25_deviation",
+        "return5d",
+        "return20d",
+        "median_turnover20",
+        "market_daily_return",
+        "market_return5d",
+    )
+    fundamental_keys = (
+        "roe",
+        "equity_ratio",
+        "revenue_growth",
+        "operating_income_growth",
+        "net_income_growth",
+        "eps",
+        "bps",
+        "forward_pe",
+        "trailing_pe",
+        "pbr",
+        "credit_ratio",
+        "profit_margin",
+        "debt_to_equity",
+    )
+    snapshot = {
+        "technical": {
+            key: _as_float(candidate.get(key)) for key in technical_keys
+        },
+        "fundamentals_snapshot": {
+            key: _as_float(fundamentals.get(key)) for key in fundamental_keys
+        },
+    }
+    return json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _miss_reason(
+    *,
+    target_reached: bool,
+    signal_close: float,
+    next_open: float | None,
+    next_low: float | None,
+    next_close: float | None,
+) -> str:
+    """Describe the observed path mechanically; it is not a causal diagnosis."""
+    if target_reached:
+        return "翌日高値が+2.5%目標に到達"
+    if next_close is None:
+        return "翌日終値未取得"
+    if next_close < signal_close:
+        if next_open is not None and next_open < signal_close:
+            return "翌日ギャップ安・終値も基準終値未満"
+        if next_low is not None and next_low < signal_close:
+            return "日中に基準終値を割り、終値も未回復"
+        return "終値が基準終値未満"
+    if next_close > signal_close:
+        if next_low is not None and next_low < signal_close:
+            return "日中に基準終値を割った後に回復、+2.5%未達"
+        return "上昇したが+2.5%未達"
+    return "終値横ばいで+2.5%未達"
+
+
+def _next_session_metrics(
+    *,
+    price_connection: sqlite3.Connection,
+    ticker: str,
+    signal_date: str,
+    next_date: str,
+    signal_close: float,
+    signal_features_json: str | None,
+) -> dict[str, Any] | None:
+    bar = price_connection.execute(
+        """SELECT open, high, low, close, volume FROM daily_bars
+           WHERE ticker=? AND bar_date=? LIMIT 1""",
+        (ticker, next_date),
+    ).fetchone()
+    if bar is None or _as_float(bar["high"]) is None:
+        return None
+
+    next_open = _as_float(bar["open"])
+    next_high = _as_float(bar["high"])
+    next_low = _as_float(bar["low"])
+    next_close = _as_float(bar["close"])
+    next_volume = _as_float(bar["volume"])
+    try:
+        snapshot = json.loads(signal_features_json or "{}")
+        technical = snapshot.get("technical", {})
+    except (TypeError, ValueError):
+        technical = {}
+
+    average_volume = _as_float(technical.get("average_prev_volume20"))
+    if average_volume is None or average_volume <= 0:
+        average_row = price_connection.execute(
+            """SELECT AVG(volume) FROM (
+                   SELECT volume FROM daily_bars
+                   WHERE ticker=? AND bar_date<?
+                   ORDER BY bar_date DESC LIMIT 20
+               )""",
+            (ticker, signal_date),
+        ).fetchone()
+        average_volume = _as_float(average_row[0]) if average_row else None
+
+    market_rows = price_connection.execute(
+        """SELECT bar_date, close FROM daily_bars
+           WHERE ticker='^N225' AND bar_date<=?
+           ORDER BY bar_date DESC LIMIT 2""",
+        (next_date,),
+    ).fetchall()
+    market_return = None
+    if (
+        len(market_rows) >= 2
+        and market_rows[0]["bar_date"] == next_date
+    ):
+        market_close = _as_float(market_rows[0]["close"])
+        prior_market_close = _as_float(market_rows[1]["close"])
+        if market_close is not None and prior_market_close and prior_market_close > 0:
+            market_return = market_close / prior_market_close - 1
+
+    return {
+        "next_open": next_open,
+        "next_high": next_high,
+        "next_low": next_low,
+        "next_close": next_close,
+        "next_volume": next_volume,
+        "next_open_return": next_open / signal_close - 1 if next_open is not None else None,
+        "next_high_return": next_high / signal_close - 1,
+        "next_low_return": next_low / signal_close - 1 if next_low is not None else None,
+        "next_close_return": next_close / signal_close - 1 if next_close is not None else None,
+        "next_volume_ratio": (
+            next_volume / average_volume
+            if next_volume is not None and average_volume is not None and average_volume > 0
+            else None
+        ),
+        "next_market_return": market_return,
+    }
+
+
 def _update_outcome_ledger(
     *,
     price_db: Path,
@@ -732,24 +977,123 @@ def _update_outcome_ledger(
                 daily_return REAL NOT NULL,
                 signal_close REAL NOT NULL,
                 target_price REAL NOT NULL,
+                signal_features_json TEXT,
                 next_session_date TEXT,
+                next_open REAL,
                 next_high REAL,
+                next_low REAL,
+                next_close REAL,
+                next_volume REAL,
+                next_open_return REAL,
+                next_high_return REAL,
+                next_low_return REAL,
+                next_close_return REAL,
+                next_volume_ratio REAL,
+                next_market_return REAL,
                 target_reached INTEGER,
+                miss_reason TEXT,
                 recorded_at TEXT NOT NULL,
                 resolved_at TEXT,
                 PRIMARY KEY (signal_date, ticker),
                 CHECK (target_reached IS NULL OR target_reached IN (0, 1))
             )"""
         )
+        # Existing Actions caches keep the same DB file across runs. Add fields
+        # in place so older ledgers continue without a reset or history loss.
+        existing_columns = {
+            row["name"]
+            for row in connection.execute('PRAGMA table_info("drop_outcomes")')
+        }
+        optional_columns = {
+            "signal_features_json": "TEXT",
+            "next_open": "REAL",
+            "next_low": "REAL",
+            "next_close": "REAL",
+            "next_volume": "REAL",
+            "next_open_return": "REAL",
+            "next_high_return": "REAL",
+            "next_low_return": "REAL",
+            "next_close_return": "REAL",
+            "next_volume_ratio": "REAL",
+            "next_market_return": "REAL",
+            "miss_reason": "TEXT",
+        }
+        for column, column_type in optional_columns.items():
+            if column not in existing_columns:
+                connection.execute(
+                    f'ALTER TABLE drop_outcomes ADD COLUMN "{column}" {column_type}'
+                )
         connection.execute(
             """CREATE INDEX IF NOT EXISTS idx_drop_outcomes_status_date
                ON drop_outcomes (target_reached, signal_date)"""
         )
 
+        # Enrich already-resolved older rows if the shared cache still has the
+        # next-session OHLCV. This never changes their stored target result.
+        backfill_rows = connection.execute(
+            """SELECT signal_date, ticker, signal_close, target_reached,
+                      signal_features_json, next_session_date
+               FROM drop_outcomes
+               WHERE target_reached IS NOT NULL AND next_session_date IS NOT NULL
+                 AND (next_close IS NULL OR next_low IS NULL OR miss_reason IS NULL)
+               ORDER BY signal_date, ticker"""
+        ).fetchall()
+        enriched_this_run = 0
+        for row in backfill_rows:
+            metrics = _next_session_metrics(
+                price_connection=price_connection,
+                ticker=row["ticker"],
+                signal_date=row["signal_date"],
+                next_date=row["next_session_date"],
+                signal_close=float(row["signal_close"]),
+                signal_features_json=row["signal_features_json"],
+            )
+            if metrics is None:
+                continue
+            reason = _miss_reason(
+                target_reached=bool(row["target_reached"]),
+                signal_close=float(row["signal_close"]),
+                next_open=metrics["next_open"],
+                next_low=metrics["next_low"],
+                next_close=metrics["next_close"],
+            )
+            connection.execute(
+                """UPDATE drop_outcomes SET
+                       next_open=COALESCE(next_open, ?),
+                       next_low=COALESCE(next_low, ?),
+                       next_close=COALESCE(next_close, ?),
+                       next_volume=COALESCE(next_volume, ?),
+                       next_open_return=COALESCE(next_open_return, ?),
+                       next_high_return=COALESCE(next_high_return, ?),
+                       next_low_return=COALESCE(next_low_return, ?),
+                       next_close_return=COALESCE(next_close_return, ?),
+                       next_volume_ratio=COALESCE(next_volume_ratio, ?),
+                       next_market_return=COALESCE(next_market_return, ?),
+                       miss_reason=COALESCE(miss_reason, ?)
+                   WHERE signal_date=? AND ticker=?""",
+                (
+                    metrics["next_open"],
+                    metrics["next_low"],
+                    metrics["next_close"],
+                    metrics["next_volume"],
+                    metrics["next_open_return"],
+                    metrics["next_high_return"],
+                    metrics["next_low_return"],
+                    metrics["next_close_return"],
+                    metrics["next_volume_ratio"],
+                    metrics["next_market_return"],
+                    reason,
+                    row["signal_date"],
+                    row["ticker"],
+                ),
+            )
+            enriched_this_run += 1
+
         # Resolve an old signal only when the next market session has completed
-        # and the matching stock high is present in the shared price cache.
+        # and the matching stock OHLCV is present in the shared price cache.
         pending = connection.execute(
-            """SELECT signal_date, ticker, target_price
+            """SELECT signal_date, ticker, target_price, signal_close,
+                      signal_features_json
                FROM drop_outcomes
                WHERE target_reached IS NULL AND signal_date < ?
                ORDER BY signal_date, ticker""",
@@ -766,24 +1110,47 @@ def _update_outcome_ledger(
             if session is None:
                 continue
             next_date = session["bar_date"]
-            bar = price_connection.execute(
-                """SELECT high FROM daily_bars
-                   WHERE ticker=? AND bar_date=? LIMIT 1""",
-                (row["ticker"], next_date),
-            ).fetchone()
-            next_high = _as_float(bar["high"]) if bar is not None else None
-            if next_high is None:
+            metrics = _next_session_metrics(
+                price_connection=price_connection,
+                ticker=row["ticker"],
+                signal_date=row["signal_date"],
+                next_date=next_date,
+                signal_close=float(row["signal_close"]),
+                signal_features_json=row["signal_features_json"],
+            )
+            if metrics is None:
                 # The cache can lag for an individual issue; retry on the next run.
                 continue
-            target_reached = int(next_high >= float(row["target_price"]))
+            target_reached = int(metrics["next_high"] >= float(row["target_price"]))
+            reason = _miss_reason(
+                target_reached=bool(target_reached),
+                signal_close=float(row["signal_close"]),
+                next_open=metrics["next_open"],
+                next_low=metrics["next_low"],
+                next_close=metrics["next_close"],
+            )
             connection.execute(
                 """UPDATE drop_outcomes
-                   SET next_session_date=?, next_high=?, target_reached=?, resolved_at=?
+                   SET next_session_date=?, next_open=?, next_high=?, next_low=?,
+                       next_close=?, next_volume=?, next_open_return=?, next_high_return=?,
+                       next_low_return=?, next_close_return=?, next_volume_ratio=?,
+                       next_market_return=?, target_reached=?, miss_reason=?, resolved_at=?
                    WHERE signal_date=? AND ticker=? AND target_reached IS NULL""",
                 (
                     next_date,
-                    next_high,
+                    metrics["next_open"],
+                    metrics["next_high"],
+                    metrics["next_low"],
+                    metrics["next_close"],
+                    metrics["next_volume"],
+                    metrics["next_open_return"],
+                    metrics["next_high_return"],
+                    metrics["next_low_return"],
+                    metrics["next_close_return"],
+                    metrics["next_volume_ratio"],
+                    metrics["next_market_return"],
                     target_reached,
+                    reason,
                     now_text,
                     row["signal_date"],
                     row["ticker"],
@@ -798,17 +1165,22 @@ def _update_outcome_ledger(
             grade = candidate.get("grade", {})
             fundamentals = candidate.get("fundamentals", {})
             close = float(candidate["close"])
+            signal_features_json = _build_signal_feature_snapshot(
+                candidate, fundamentals
+            )
             connection.execute(
                 """INSERT INTO drop_outcomes (
                        signal_date, ticker, company_name, grade, score,
-                       daily_return, signal_close, target_price, recorded_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       daily_return, signal_close, target_price,
+                       signal_features_json, recorded_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(signal_date, ticker) DO UPDATE SET
                        company_name=excluded.company_name,
                        grade=excluded.grade,
                        score=excluded.score,
                        daily_return=excluded.daily_return,
                        signal_close=excluded.signal_close,
+                       signal_features_json=excluded.signal_features_json,
                        target_price=excluded.target_price
                    WHERE drop_outcomes.target_reached IS NULL""",
                 (
@@ -820,6 +1192,7 @@ def _update_outcome_ledger(
                     float(candidate["daily_return"]),
                     close,
                     close * 1.025,
+                    signal_features_json,
                     now_text,
                 ),
             )
@@ -843,6 +1216,34 @@ def _update_outcome_ledger(
                FROM drop_outcomes
                WHERE target_reached IS NOT NULL
                GROUP BY grade"""
+        ).fetchall()
+        high_stats = connection.execute(
+            """SELECT COUNT(*) AS resolved,
+                      SUM(target_reached) AS hits,
+                      AVG(next_high_return) AS mean_high_return,
+                      AVG(next_close_return) AS mean_close_return,
+                      AVG(next_low_return) AS mean_low_return
+               FROM drop_outcomes
+               WHERE grade='高' AND target_reached IS NOT NULL"""
+        ).fetchone()
+        high_pending = connection.execute(
+            "SELECT COUNT(*) FROM drop_outcomes WHERE grade='高' AND target_reached IS NULL"
+        ).fetchone()[0]
+        high_misses = connection.execute(
+            """SELECT signal_date, ticker, company_name, signal_close, target_price,
+                      next_high, next_low, next_close, next_volume_ratio,
+                      next_market_return, next_high_return, next_low_return,
+                      next_close_return, miss_reason
+               FROM drop_outcomes
+               WHERE grade='高' AND target_reached=0
+               ORDER BY signal_date DESC, ticker
+               LIMIT 10"""
+        ).fetchall()
+        high_feature_rows = connection.execute(
+            """SELECT target_reached, signal_features_json
+               FROM drop_outcomes
+               WHERE grade='高' AND target_reached IS NOT NULL
+                 AND signal_features_json IS NOT NULL"""
         ).fetchall()
     finally:
         price_connection.close()
@@ -873,6 +1274,102 @@ def _update_outcome_ledger(
             f"評価「{grade}」: 判定済み{n}件 / +2.5%到達率 {grade_hits / n:.1%} / "
             f"目標価格が翌日高値を上回った確率 {grade_misses / n:.1%}"
         )
+
+    high_resolved = int(high_stats["resolved"] or 0)
+    high_hits = int(high_stats["hits"] or 0)
+    lines.append(
+        f"高評価の翌日値動き: 判定済み{high_resolved}件 / 未到達{high_resolved - high_hits}件 / "
+        f"判定待ち{int(high_pending)}件 / 平均翌日高値 {_format_pct(high_stats['mean_high_return'])} / "
+        f"平均翌日安値 {_format_pct(high_stats['mean_low_return'])} / "
+        f"平均翌日終値 {_format_pct(high_stats['mean_close_return'])}"
+    )
+
+    if high_misses:
+        lines.append("高評価・+2.5%未到達（直近10件。値動きはsignal close比）:")
+        for row in high_misses:
+            high_return = _as_float(row["next_high_return"])
+            if high_return is None and row["next_high"] is not None:
+                high_return = float(row["next_high"]) / float(row["signal_close"]) - 1
+            low_return = _as_float(row["next_low_return"])
+            close_return = _as_float(row["next_close_return"])
+            shortfall = (
+                (float(row["target_price"]) - float(row["next_high"]))
+                / float(row["signal_close"])
+                if row["next_high"] is not None and float(row["signal_close"]) > 0
+                else None
+            )
+            detail = (
+                f"{row['signal_date']} {row['company_name'] or row['ticker']} ({row['ticker']}): "
+                f"翌日高値 {_format_pct(high_return)} / 安値 {_format_pct(low_return)} / "
+                f"終値 {_format_pct(close_return)} / 目標まで不足 {_format_pct(shortfall)} / "
+                f"翌日出来高比 {_format_number(row['next_volume_ratio'], '倍', 2)} / "
+                f"日経平均 {_format_pct(row['next_market_return'])} / "
+                f"観測分類={row['miss_reason'] or '翌日OHLCV補完待ち'}"
+            )
+            lines.append(f"・{detail}")
+    else:
+        lines.append("高評価の+2.5%未到達銘柄: 現時点で判定済みなし")
+
+    # Show factor averages only where snapshots were actually stored. The old
+    # ledger lacks point-in-time feature snapshots, so no retrospective values
+    # are fabricated for those rows.
+    factor_labels = {
+        "volume_ratio": ("急落日の出来高比", "multiple"),
+        "open_gap_return": ("急落日の始値ギャップ", "percent"),
+        "return20d": ("急落日までの20日騰落率", "percent"),
+        "return5d": ("急落日までの5日騰落率", "percent"),
+        "atr14_ratio": ("急落日のATR14比率", "percent"),
+        "lower_wick_ratio": ("急落日の下ヒゲ比率", "percent"),
+        "close_location": ("急落日の終値位置", "percent"),
+        "sma25_deviation": ("急落日の25日線乖離", "percent"),
+        "rsi14": ("急落日のRSI14", "number"),
+        "market_daily_return": ("急落日の日経平均騰落率", "percent"),
+        "roe": ("ROE", "percent"),
+        "equity_ratio": ("自己資本比率", "percent"),
+        "revenue_growth": ("売上成長率", "percent"),
+        "operating_income_growth": ("営業利益成長率", "percent"),
+        "forward_pe": ("予想PER", "multiple"),
+        "pbr": ("PBR", "multiple"),
+        "credit_ratio": ("信用倍率", "multiple"),
+    }
+    factor_groups: dict[int, list[dict[str, Any]]] = {0: [], 1: []}
+    for row in high_feature_rows:
+        try:
+            snapshot = json.loads(row["signal_features_json"])
+            technical = snapshot.get("technical", {})
+            fundamentals = snapshot.get("fundamentals_snapshot", {})
+            factor_groups[int(row["target_reached"])].append(
+                {**technical, **fundamentals}
+            )
+        except (TypeError, ValueError, AttributeError):
+            continue
+    if factor_groups[0] or factor_groups[1]:
+        lines.append("高評価の到達/未達別・急落日時点の追加指標平均（記録のある分のみ。因果関係を示すものではありません）:")
+        for reached, label in ((1, "到達"), (0, "未達")):
+            samples = factor_groups[reached]
+            if not samples:
+                lines.append(f"・{label}: 特徴量スナップショット不足")
+                continue
+            values = []
+            for key, (feature_name, display_type) in factor_labels.items():
+                observed = [
+                    value
+                    for sample in samples
+                    if (value := _as_float(sample.get(key))) is not None
+                ]
+                if observed:
+                    average = float(np.mean(observed))
+                    formatted = (
+                        _format_pct(average)
+                        if display_type == "percent"
+                        else _format_number(
+                            average,
+                            "" if display_type == "number" else "倍",
+                            1 if display_type == "number" else 2,
+                        )
+                    )
+                    values.append(f"{feature_name} {formatted}")
+            lines.append(f"・{label} n={len(samples)}: " + " / ".join(values))
     return "\n".join(lines)
 
 
