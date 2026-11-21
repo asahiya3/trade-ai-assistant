@@ -271,6 +271,7 @@ def run_daily(
         )
         range_legacy_ledger = RangePaperLedger(
             range_legacy_comparison_paper_db,
+            allow_new_entries=False,
             cost_bps_per_side=paper_cost_bps_per_side,
             shares_per_trade=paper_lot_size,
             initial_capital=paper_initial_capital,
@@ -514,23 +515,17 @@ def run_daily(
         print(rsi_report)
 
         print("\n--- レンジ下限・反発戦略 ---")
-        # 旧台帳の既存注文・建玉は引き続き更新するが、新しい比較シグナルは別台帳に記録する。
+        # 従来からのレンジ台帳の既存注文・建玉を更新する。
         if range_existing_ledger is not None:
             update_range_paper_trades(
                 range_existing_ledger, verbose=True, frames=frames
             )
 
-        legacy_range_report = run_range_screening(
-            paper_ledger=range_legacy_ledger,
-            period=period,
-            min_median_turnover_yen=min_median_turnover_yen,
-            verbose=False,
-            universe=scan_universe,
-            frames=frames,
-            filter_profile="legacy",
-        )
-        print("旧条件（比較用）の候補。LINE通知には含めません:")
-        print(legacy_range_report)
+        if range_legacy_ledger is not None:
+            update_range_paper_trades(
+                range_legacy_ledger, verbose=False, frames=frames
+            )
+        print("レンジ旧条件（レガシー・フォワード）の新規シグナル・エントリーは停止中です。")
 
         range_report = run_range_screening(
             paper_ledger=range_conservative_ledger,
@@ -689,7 +684,7 @@ def main() -> None:
     parser.add_argument(
         "--range-legacy-comparison-paper-db",
         default=DEFAULT_RANGE_LEGACY_COMPARISON_PAPER_DB,
-        help="明日以降の新旧比較用・旧条件台帳",
+        help="レンジ旧条件（レガシー・フォワード）の既存建玉管理用台帳",
     )
     parser.add_argument(
         "--range-conservative-paper-db",

@@ -5,6 +5,7 @@ import json
 import sqlite3
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -226,6 +227,8 @@ class RangePaperLedger:
         shares_per_trade: int = DEFAULT_PAPER_LOT_SIZE,
         initial_capital: float = DEFAULT_PAPER_INITIAL_CAPITAL,
         max_positions: int = DEFAULT_PAPER_MAX_POSITIONS,
+        *,
+        allow_new_entries: bool = True,
     ):
         if cost_bps_per_side < 0:
             raise ValueError("cost_bps_per_side は0以上を指定してください。")
@@ -233,6 +236,9 @@ class RangePaperLedger:
             raise ValueError("株数・初期資金・最大保有数は正数を指定してください。")
 
         self.path = path
+        self.allow_new_entries = (
+            allow_new_entries and Path(path).name != DEFAULT_RANGE_LEGACY_COMPARISON_PAPER_DB
+        )
         self.cost_bps_per_side = float(cost_bps_per_side)
         self.shares_per_trade = int(shares_per_trade)
         self.initial_capital = float(initial_capital)
@@ -357,6 +363,8 @@ class RangePaperLedger:
         return self.initial_capital + float(realized) - float(invested)
 
     def record_signal(self, ticker: str, name: str, candidate: dict, plan: dict) -> bool:
+        if not self.allow_new_entries:
+            return False
         signal_date = trading_date_key(candidate["signal_date"])
         existing = self.connection.execute(
             "SELECT 1 FROM range_paper_trades WHERE ticker=? AND signal_date=?",
@@ -560,6 +568,14 @@ class RangePaperLedger:
 
     def process_active_data(self, frames: dict[str, pd.DataFrame]) -> int:
         """未処理日足を日付順に進め、pending 注文は優先度スコア順に判定する。"""
+        if not self.allow_new_entries:
+            with self.connection:
+                self.connection.execute(
+                    "UPDATE range_paper_trades SET status='skipped_entries_disabled', "
+                    "skip_reason=?, updated_at=? WHERE status='pending'",
+                    ("新規エントリー停止", self._now_iso()),
+                )
+
         pending_rows = self.connection.execute(
             "SELECT id, ticker, signal_date, selection_score, selection_features "
             "FROM range_paper_trades WHERE status='pending'"
@@ -705,7 +721,7 @@ def update_active_paper_trades(
             except Exception as exc:
                 if verbose:
                     print(f"⚠️ [{ticker}] ペーパートレード更新をスキップ: {exc}")
-    if frames:
+    if frames or not ledger.allow_new_entries:
         updated = ledger.process_active_data(frames)
         if verbose:
             print(f"レンジ戦略の既存注文・建玉を {updated} 件更新しました。")
@@ -730,6 +746,9 @@ def run_screening(
     ]
     for ledger in active_ledgers:
         update_active_paper_trades(ledger, verbose=verbose, frames=frames)
+
+    if paper_ledger is not None and not paper_ledger.allow_new_entries:
+        return "レンジ旧条件（レガシー・フォワード）の新規シグナル・エントリーは停止中です。"
 
     if universe is not None:
         universe = list(universe)
