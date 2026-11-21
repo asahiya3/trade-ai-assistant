@@ -378,6 +378,14 @@ def run_daily(
                 error_count += 1
                 if error_count <= 5:
                     print(f"⚠️ [{ticker}] 共通株価データ取得に失敗: {error}")
+        if paper_trading and not tickers and max_tickers is None:
+            try:
+                from lowvol_paper import run_monthly
+
+                run_monthly(frames, scan_universe, market_df)
+            except Exception as error:
+                print(f"⚠️ 低ボラティリティ＋クオリティ台帳の更新を保留: {error}")
+
         print(
             f"共通株価取得完了: 成功 {len(frames)}銘柄 / 失敗 {error_count}銘柄。"
             "失敗銘柄は各戦略のスクリーニングと台帳更新から除外します。"

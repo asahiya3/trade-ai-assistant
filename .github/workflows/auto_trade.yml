@@ -26,6 +26,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      pull-requests: read
 
     steps:
       - name: リポジトリをチェックアウト
@@ -60,6 +61,15 @@ jobs:
           key: drop-5pct-outcome-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             drop-5pct-outcome-v1-${{ github.ref_name }}-
+
+      - name: 低ボラティリティ＋クオリティ台帳を復元
+        uses: actions/cache/restore@v4
+        id: restore-lowvol-ledger
+        with:
+          path: lowvol_paper_trades.sqlite3
+          key: lowvol-ledger-v1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            lowvol-ledger-v1-${{ github.ref_name }}-
 
       - name: ペーパートレード台帳を復元
         uses: actions/cache/restore@v4
@@ -222,6 +232,9 @@ jobs:
             range_paper_trades_conservative.sqlite3; do
             cp "recovery-artifacts/${database}" "${database}"
           done
+          if [[ -s recovery-artifacts/lowvol_paper_trades.sqlite3 ]]; then
+            cp recovery-artifacts/lowvol_paper_trades.sqlite3 lowvol_paper_trades.sqlite3
+          fi
           if [[ -s recovery-artifacts/paper_trades_time_exit_5d.sqlite3 ]]; then
             cp recovery-artifacts/paper_trades_time_exit_5d.sqlite3 paper_trades_time_exit_5d.sqlite3
           else
@@ -283,6 +296,7 @@ jobs:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_USER_ID: ${{ secrets.LINE_USER_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LOWVOL_GITHUB_TOKEN: ${{ github.token }}
         run: python daily_runner.py --paper-trading --period 2y --paper-lot-size 100 --paper-initial-capital 10000000 --paper-max-positions 5 --line-max-candidates 3 --rsi-time-exit-paper-db paper_trades_time_exit_5d.sqlite3 --rsi-time-exit-days 5 --rsi-gemini-paper-db rsi_gemini_paper_trades.sqlite3 --range-paper-db range_paper_trades.sqlite3 --range-legacy-comparison-paper-db range_paper_trades_legacy_forward.sqlite3 --range-conservative-paper-db range_paper_trades_conservative.sqlite3 --range-gemini-paper-db range_paper_trades_gemini.sqlite3 --candlestick-shadow-gemini-paper-db candlestick_shadow_gemini_paper_trades.sqlite3 --gap-stress-paper-db gap_stress_paper_trades.sqlite3 --gap-stress-gemini-paper-db gap_stress_gemini_paper_trades.sqlite3 --hybrid-paper-db trend_follow_hybrid_paper_trades.sqlite3 --hybrid-gemini-paper-db trend_follow_hybrid_gemini_paper_trades.sqlite3
 
       - name: 5%以上下落銘柄の反発条件をLINE通知
@@ -385,6 +399,13 @@ jobs:
           path: trend_follow_hybrid_paper_trades.sqlite3
           key: ${{ steps.restore-hybrid-ledger.outputs.cache-primary-key }}
 
+      - name: 低ボラティリティ＋クオリティ台帳をキャッシュに保存
+        if: ${{ always() && steps.restore-lowvol-ledger.outputs.cache-primary-key != '' && hashFiles('lowvol_paper_trades.sqlite3') != '' && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
+        uses: actions/cache/save@v4
+        with:
+          path: lowvol_paper_trades.sqlite3
+          key: ${{ steps.restore-lowvol-ledger.outputs.cache-primary-key }}
+
       - name: 台帳をActions成果物として保存
         if: ${{ always() && ((inputs.recovery_run_id == '' && inputs.recovery_artifact_name == '') || steps.install-recovery-ledger.outcome == 'success') }}
         uses: actions/upload-artifact@v4
@@ -393,6 +414,7 @@ jobs:
           path: |
             paper_trades.sqlite3
             drop_5pct_outcomes.sqlite3
+            lowvol_paper_trades.sqlite3
             range_paper_trades.sqlite3
             range_paper_trades_legacy_forward.sqlite3
             range_paper_trades_conservative.sqlite3
