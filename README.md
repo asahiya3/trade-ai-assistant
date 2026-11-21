@@ -123,7 +123,7 @@ GASからRSI回復・レンジ反発・ローソク足の各戦略を実行す�
 python3 daily_runner.py --paper-trading --period 6mo
 ```
 
-台帳はRSIの現行10日ルール `paper_trades.sqlite3`、RSIの5日期限決済比較用 `paper_trades_time_exit_5d.sqlite3`、既存建玉更新用の `range_paper_trades.sqlite3`、旧条件の比較用 `range_paper_trades_legacy_forward.sqlite3`、保守条件の `range_paper_trades_conservative.sqlite3`、現行ローソク足の `candlestick_paper_trades.sqlite3`、ローソク足候補条件比較用の `candlestick_shadow_paper_trades.sqlite3` に分けます。RSIの2台帳は同じ候補と共有日足データを使い、期限決済の違いが混ざらないよう資金・保有・損益を独立して記録します。5日案は少数の1か月再現で改善仮説が出た条件で、優位性が確定したものではありません。旧条件と保守条件も同じ日足データから新規シグナルを作り、それぞれ独立した初期資金1,000万円・100株・最大保有5銘柄でペーパートレードします。指定銘柄だけを確認する場合は `--tickers 8136.T 8303.T`、先頭100銘柄だけに絞る場合は `--max-tickers 100` を追加できます。
+台帳はRSIの現行10日ルール `paper_trades.sqlite3`、RSIの5日期限決済比較用 `paper_trades_time_exit_5d.sqlite3`、既存建玉更新用の `range_paper_trades.sqlite3`、旧条件の比較用 `range_paper_trades_legacy_forward.sqlite3`、保守条件の `range_paper_trades_conservative.sqlite3`、現行ローソク足の `candlestick_paper_trades.sqlite3`、ローソク足候補条件比較用の `candlestick_shadow_paper_trades.sqlite3` に分けます。RSIの2台帳は同じ候補と共有日足データを使い、期限決済の違いが混ざらないよう資金・保有・損益を独立して記録します。5日案は少数の1か月再現で改善仮説が出た条件で、優位性が確定したものではありません。保守条件は同じ日足データから新規シグナルを作り、独立した初期資金1,000万円・100株・最大保有5銘柄でペーパートレードします。レガシー・フォワード台帳では新規シグナルと新規エントリーを停止し、未約定注文は約定対象から外して履歴に残します。保有中の建玉は通常の決済ルールで引き続き管理します。指定銘柄だけを確認する場合は `--tickers 8136.T 8303.T`、先頭100銘柄だけに絞る場合は `--max-tickers 100` を追加できます。
 
 この入口はGeminiを呼ばず、3種類の候補を標準出力に表示します。LINE連携を設定している場合は、各戦略の候補総数と、20日中央値売買代金が大きい候補を各3件まで通知します。`--line-max-candidates` で各戦略の通知件数を変更できます。このLINE表示順位は流動性順で、台帳の優先度スコアとは別です。全候補の詳細は実行ログで確認できます。RSI戦略の日経平均マクロ判定では指数データを別途取得し、候補銘柄のROE判定では候補ごとに `yfinance` の企業情報を照会します。そのため、共有されるのは**JPX銘柄一覧と個別銘柄の日足履歴**です。各戦略を単独で動かす場合は、`trading.py`、`range_trading.py`、`candlestick_trading.py` を直接実行できます。
 
