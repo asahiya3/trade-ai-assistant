@@ -36,6 +36,7 @@ COST_PER_SIDE = 0.001
 CLOSE_TIME = time(15, 30)
 PR_BRANCH = "codex/lowvol-quality-paper"
 CALENDAR_URL = "https://www.jpx.co.jp/english/corporate/about-jpx/calendar/index.html"
+EARNINGS_CALENDAR_URL = "https://finance.yahoo.com/calendar/earnings"
 
 
 @dataclass(frozen=True)
@@ -147,7 +148,19 @@ def screen_ticker(ticker, frame, sessions, session, raw_frame=None):
     return "eligible", Candidate(ticker, float(closes.iloc[-1]), volatility, average, *quarter)
 
 
+def check_earnings_calendar():
+    # yfinance can report a failed HTTP request as an empty earnings table.
+    response = requests.get(
+        EARNINGS_CALENDAR_URL,
+        params={"symbol": "7203.T", "offset": 0, "size": 25},
+        timeout=20,
+    )
+    response.raise_for_status()
+
+
 def select(universe, frames, sessions, session, raw_frames=None):
+    check_earnings_calendar()
+
     def evaluate(ticker):
         try:
             raw = raw_frames.get(ticker) if raw_frames is not None else None
@@ -158,6 +171,7 @@ def select(universe, frames, sessions, session, raw_frames=None):
 
     with ThreadPoolExecutor(max_workers=8) as executor:
         results = list(executor.map(evaluate, sorted(set(universe))))
+    check_earnings_calendar()
     counts = Counter(reason for reason, _ in results)
     eligible = sorted(
         (candidate for _, candidate in results if candidate is not None),
@@ -387,6 +401,7 @@ def main():
     session = args.dry_run
     if session != month_end(session.year, session.month, market_holidays([session.year])):
         parser.error("--dry-run must be the last TSE session of the month")
+    check_earnings_calendar()
     market = fetch_adjusted_daily_bars("^N225", period="2y")
     sessions = price_sessions(market, session)
     universe = fetch_jpx_stock_universe()
