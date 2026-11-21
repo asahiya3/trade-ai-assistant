@@ -5,7 +5,7 @@ from calendar import monthrange
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, time, timedelta
 from io import BytesIO
 import json
@@ -84,6 +84,23 @@ def bars_by_date(frame):
     bars = frame.copy()
     bars.index = pd.Index([trading_date_key(day) for day in bars.index])
     return bars[~bars.index.duplicated(keep="last")]
+
+
+def stock_splits(bars):
+    if "Stock Splits" not in bars:
+        return {}
+    return {
+        day: float(ratio)
+        for day, ratio in bars["Stock Splits"].dropna().items()
+        if ratio > 0
+    }
+
+
+def close_on_share_basis(bars, session, splits):
+    # Yahoo restates earlier bars for splits. Undo splits effective after
+    # this session so the close matches the shares outstanding on that day.
+    close = float(bars["Close"].get(session, math.nan))
+    return close * math.prod(ratio for day, ratio in splits.items() if day > session)
 
 
 def disclosed_quarter(instrument, session):
@@ -195,6 +212,15 @@ def connect(path):
             monthly_return REAL NOT NULL
         )
     """)
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS stock_split_events (
+            month TEXT NOT NULL,
+            ticker TEXT NOT NULL,
+            session TEXT NOT NULL,
+            ratio REAL NOT NULL,
+            PRIMARY KEY (month, ticker, session)
+        )
+    """)
     return db
 
 
@@ -205,7 +231,7 @@ def account(db):
     return row["month"], row["cash"], row["nav"], json.loads(row["holdings_json"])
 
 
-def rebalance(db, session, now, selection, counts, prices, previous_month):
+def rebalance(db, session, now, selection, counts, prices, previous_month, split_events=()):
     month = session.strftime("%Y-%m")
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -216,6 +242,14 @@ def rebalance(db, session, now, selection, counts, prices, previous_month):
             raise RuntimeError("Ledger advanced during selection; retry in order")
         if len(selection) != 10:
             raise RuntimeError("Fewer than ten confirmed eligible stocks; retry")
+
+        ratios = {}
+        for ticker, _, ratio in split_events:
+            ratios[ticker] = ratios.get(ticker, 1) * ratio
+        for ticker, ratio in ratios.items():
+            holding = holdings[ticker]
+            holding["shares"] = round(holding["shares"] * ratio, 10)
+            holding["average_price"] /= ratio
 
         old = {ticker: item["shares"] for ticker, item in holdings.items()}
         nav = cash + sum(shares * prices[ticker] for ticker, shares in old.items())
@@ -268,6 +302,10 @@ def rebalance(db, session, now, selection, counts, prices, previous_month):
              json.dumps([asdict(item) for item in selection]), json.dumps(counts),
              json.dumps(trades), json.dumps(new_holdings), remaining, new_nav,
              new_nav / previous_nav - 1),
+        )
+        db.executemany(
+            "INSERT INTO stock_split_events VALUES (?, ?, ?, ?)",
+            [(month, ticker, day, ratio) for ticker, day, ratio in split_events],
         )
     print(f"[lowvol] {month}: cash={remaining:,.2f}, NAV={new_nav:,.2f}, trades={len(trades)}")
     return True
@@ -376,18 +414,36 @@ def run_monthly(frames, universe, market_frame, path=DB_PATH, now=None):
             if len(sessions) != 61:
                 raise RuntimeError(f"Fewer than 61 market sessions available for {session}")
             prices = {}
+            split_events = []
+            as_of = session.isoformat()
+            previous_session = (
+                db.execute("SELECT session FROM rebalances WHERE month = ?", (last_month,))
+                .fetchone()["session"]
+                if holdings else None
+            )
             for ticker in holdings:
                 frame = frames.get(ticker)
                 if frame is None or session.isoformat() not in bars_by_date(frame).index:
                     frame = fetch_adjusted_daily_bars(ticker, period="2y")
-                price = float(bars_by_date(frame)["Close"].get(session.isoformat(), math.nan))
+                bars = bars_by_date(frame)
+                splits = stock_splits(bars)
+                price = close_on_share_basis(bars, as_of, splits)
+                split_events.extend(
+                    (ticker, day, ratio) for day, ratio in sorted(splits.items())
+                    if previous_session < day <= as_of
+                )
                 if not math.isfinite(price) or price <= 0:
                     raise RuntimeError(f"Missing month-end mark for holding {ticker}")
                 prices[ticker] = price
             selection, counts = select((ticker for ticker, _ in universe), frames, sessions, session)
             print(f"[lowvol] {session} filters={counts}")
-            prices.update({item.ticker: item.price for item in selection})
-            rebalance(db, session, now, selection, counts, prices, last_month)
+            selection_on_share_basis = []
+            for item in selection:
+                if item.ticker not in prices:
+                    bars = bars_by_date(frames[item.ticker])
+                    prices[item.ticker] = close_on_share_basis(bars, as_of, stock_splits(bars))
+                selection_on_share_basis.append(replace(item, price=prices[item.ticker]))
+            rebalance(db, session, now, selection_on_share_basis, counts, prices, last_month, split_events)
             last_month, _, _, holdings = account(db)
 
 
