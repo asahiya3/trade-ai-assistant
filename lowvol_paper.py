@@ -36,7 +36,6 @@ COST_PER_SIDE = 0.001
 CLOSE_TIME = time(15, 30)
 PR_BRANCH = "codex/lowvol-quality-paper"
 CALENDAR_URL = "https://www.jpx.co.jp/english/corporate/about-jpx/calendar/index.html"
-EARNINGS_CALENDAR_URL = "https://finance.yahoo.com/calendar/earnings"
 
 
 @dataclass(frozen=True)
@@ -149,13 +148,11 @@ def screen_ticker(ticker, frame, sessions, session, raw_frame=None):
 
 
 def check_earnings_calendar():
-    # yfinance can report a failed HTTP request as an empty earnings table.
-    response = requests.get(
-        EARNINGS_CALENDAR_URL,
-        params={"symbol": "7203.T", "offset": 0, "size": 25},
-        timeout=20,
-    )
-    response.raise_for_status()
+    # Probe through the same client as the screen. An HTTP failure can
+    # surface as an empty earnings table in yfinance.
+    earnings = yf.Ticker("7203.T").get_earnings_dates(limit=12)
+    if earnings is None or earnings.empty or not earnings["Reported EPS"].notna().any():
+        raise RuntimeError("Yahoo Finance earnings calendar unavailable via yfinance")
 
 
 def select(universe, frames, sessions, session, raw_frames=None):
