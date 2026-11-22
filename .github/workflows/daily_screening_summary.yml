@@ -50,7 +50,7 @@ jobs:
         if: ${{ always() && hashFiles('daily_summary.md') != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: daily-summary-${{ github.event.workflow_run.run_number }}-${{ github.event.workflow_run.run_attempt }}
+          name: daily-summary-${{ github.event.workflow_run.run_number }}-${{ github.event.workflow_run.run_attempt }}-summary-${{ github.run_attempt }}
           path: daily_summary.md
           if-no-files-found: error
           retention-days: 90
