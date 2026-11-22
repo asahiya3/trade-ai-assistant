@@ -175,3 +175,14 @@ JPX休業日カレンダーで最終営業日を判定し、確定足を取得�
 - `lowvol_paper_trades.sqlite3` の `rebalances` に対象月を主キーとして、選定と財務根拠、売買、保有、現金、評価額、月次リターンをまとめて保存します。初月のリターンは初期資金を基準に計算します。Actionsでは専用キャッシュと台帳Artifactで引き継ぎます。
 
 直近の公表済み月末については `python lowvol_paper.py --dry-run YYYY-MM-DD` で、台帳に書き込まず選定を確認できます。JPXの公開銘柄一覧は直近公表分に更新されるため、古い月の追いつきやドライランで当時の一覧が取得できない場合は、取得時点の一覧を使います。
+
+### 本番に影響を出さずに変更を確認する
+
+`Screening Validation` は `main` 向けのPRの作成・更新・再オープン時に実行されます。
+手動で確認する場合は Actions → Screening Validation → Run workflow で対象ブランチを選択します。
+
+- `screening_run_id` を空にすると、固定の検証用日足で通常のScreening処理を実行します。通常・Gemini版ハイブリッドの約定、5%下落記録の判定、低ボラティリティ戦略の月末処理、SQLite集計、月次Issueと実行IDの重複防止を確認します。集計と模擬LINE・Issueの内容は `screening-validation-*` Artifactで確認できます。
+- `screening_run_id` に `main` の完了済みScreeningの実行IDを指定すると、その実台帳Artifactのコピーを読み取り専用で再集計します。出力は `screening-replay-*` Artifactの `daily_summary.md` です。Screeningの再実行は伴いません。
+
+検証Workflowは本番キャッシュ、LINE・Geminiのシークレット、Issue書き込み権限を使いません。集計やScreeningのテスト処理は外部ネットワークを切り離して実行します。
+固定データで確認する範囲はコードと記録の挙動です。実際の外部API応答・通知の配送、本番の `workflow_run` 発火は通常運用の実行結果で確認します。
