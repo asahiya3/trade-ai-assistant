@@ -1,0 +1,63 @@
+name: Daily Screening Summary
+
+on:
+  workflow_run:
+    workflows: [Auto Trade Screening]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+
+# Serialize monthly issue creation and run-ID checks across completed runs.
+concurrency:
+  group: daily-screening-summary
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  summarize:
+    if: ${{ github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.path == '.github/workflows/auto_trade.yml' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: 集計スクリプトをチェックアウト
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: 発火元の台帳Artifactを取得
+        id: download
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: paper-trades-${{ github.event.workflow_run.run_number }}-${{ github.event.workflow_run.run_attempt }}
+          path: screening-ledgers
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: daily_summary.md を生成
+        id: summary
+        env:
+          DOWNLOAD_RESULT: ${{ steps.download.outcome }}
+        run: python3 scripts/daily_screening_summary.py report --ledgers screening-ledgers --output daily_summary.md --download "$DOWNLOAD_RESULT"
+
+      # Artifacts from the upstream run are immutable and belong to that run.
+      - name: レポートArtifactを保存
+        id: upload
+        if: ${{ always() && hashFiles('daily_summary.md') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-summary-${{ github.event.workflow_run.run_number }}-${{ github.event.workflow_run.run_attempt }}-summary-${{ github.run_attempt }}
+          path: daily_summary.md
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: 月次Issueに投稿
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPLOAD_RESULT: ${{ steps.upload.outcome }}
+        run: python3 scripts/daily_screening_summary.py publish --report daily_summary.md --summary-run-id "$GITHUB_RUN_ID" --upload-result "$UPLOAD_RESULT"
