@@ -164,12 +164,30 @@ def screen_ticker(ticker, frame, sessions, session, raw_frame=None):
     return "eligible", Candidate(ticker, float(closes.iloc[-1]), volatility, average, *quarter)
 
 
-def check_earnings_calendar():
+def earnings_calendar_available():
     # Probe through the same client as the screen. An HTTP failure can
     # surface as an empty earnings table in yfinance.
-    earnings = yf.Ticker("7203.T").get_earnings_dates(limit=12)
-    if earnings is None or earnings.empty or not earnings["Reported EPS"].notna().any():
-        raise RuntimeError("Yahoo Finance earnings calendar unavailable via yfinance")
+    try:
+        earnings = yf.Ticker("7203.T").get_earnings_dates(limit=12)
+        return (
+            earnings is not None
+            and not earnings.empty
+            and bool(earnings["Reported EPS"].notna().any())
+        )
+    except Exception:
+        return False
+
+
+def check_earnings_calendar():
+    # The calendar probe is a canary, not a gate. When Yahoo's earnings
+    # endpoint is down, per-ticker screening already classifies every
+    # affected stock as financials_unavailable, and the ten-stock minimum
+    # enforced by run_monthly()/rebalance() still blocks a rebalance built
+    # on missing financials. Warn and let the screen proceed, so a
+    # transient endpoint failure cannot stall the monthly rebalance.
+    if not earnings_calendar_available():
+        print("[lowvol] WARNING: Yahoo Finance earnings calendar unavailable "
+              "via yfinance; proceeding with selection anyway")
 
 
 def select(universe, frames, sessions, session, raw_frames=None):
